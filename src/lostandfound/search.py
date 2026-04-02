@@ -207,3 +207,4 @@ def fuse_bookmark_hits(
 
     fused.sort(key=lambda item: item["score"], reverse=True)
     return fused[:top_k]
+

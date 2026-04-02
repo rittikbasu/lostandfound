@@ -34,6 +34,9 @@ The current extraction workflow and X-specific scraper rules are documented in
 The bookmark-to-embedding normalization contract is documented in
 `docs/embedding-contract.md`.
 
+The benchmark dataset format and evaluation workflow are documented in
+`docs/eval-benchmark.md`.
+
 ## Python App
 
 Install `uv` if you do not already have it:
@@ -155,11 +158,23 @@ Run local exact top-k search:
 uv run lostandfound search "css animation thinking indicator"
 ```
 
-By default, search now fuses the text index with the image index when image
-vectors exist. To compare against the text-only baseline:
+Run the benchmark-backed adaptive mode, which falls back to mixed retrieval when
+the text-only top score looks weak:
 
 ```bash
-uv run lostandfound search "css animation thinking indicator" --text-only
+uv run lostandfound search "css animation thinking indicator" --adaptive
+```
+
+To compare against the plain text-only baseline:
+
+```bash
+uv run lostandfound search "css animation thinking indicator"
+```
+
+To force the current image-fusion mode:
+
+```bash
+uv run lostandfound search "css animation thinking indicator" --image-fusion
 ```
 
 Show local DB and index health:
@@ -179,6 +194,7 @@ Search output now includes:
 - startup timings for loading the index and model
 - per-query timings for embedding and exact search
 - a simple confidence label based on the top score
+- optional adaptive routing between text-only and mixed retrieval
 - optional image-score fusion with configurable text/image weights
 
 ## Image Embeddings
@@ -203,3 +219,92 @@ uv run lostandfound embed generate-images --limit 10
 
 Image media is downloaded on demand into the local cache under
 `artifacts/downloads/images` and reused across runs.
+
+## Benchmarking
+
+Create an editable benchmark dataset template:
+
+```bash
+uv run lostandfound eval init-template
+```
+
+Run the benchmark against the current local index:
+
+```bash
+uv run lostandfound eval run data/eval/benchmark.json --summary-only
+```
+
+Compare text-only, fusion, and adaptive search:
+
+```bash
+uv run lostandfound eval run data/eval/benchmark.json --mode text_only --mode fused --mode adaptive --adaptive-threshold 0.66
+```
+
+Optionally save the full JSON report:
+
+```bash
+uv run lostandfound eval run data/eval/benchmark.json --write-report artifacts/evals/latest.json
+```
+
+Sweep text/image fusion weights on the current benchmark:
+
+```bash
+uv run lostandfound eval sweep-fusion data/eval/benchmark.json --summary-only
+```
+
+## Retrieval Decision
+
+Retrieval modes:
+
+- `text_only`: query and rank using only the text document index
+- `fused`: combine text and image scores with fixed weights
+- `mixed`: use the multimodal text+image index directly
+- `adaptive`: use `text_only` first and fall back to `mixed` only when the top
+  text score is weak
+
+The current default retrieval strategy is `adaptive`:
+
+- run `text_only` first
+- if the top text score is weak, fall back to `mixed` text+image retrieval
+
+This choice is benchmarked, not intuitive.
+
+Core metrics:
+
+- `MRR@10`: how high the first relevant result appears on average
+- `nDCG@10`: how well the whole top-10 ranking is ordered, using graded
+  relevance labels
+
+On the current `32`-query benchmark:
+
+| Mode | Notes | MRR@10 | nDCG@10 |
+| --- | --- | ---: | ---: |
+| `text_only` | strongest plain-text baseline | `0.9084` | `0.8845` |
+| `fused` | best sweep result at `text=0.95`, `image=0.05` | `0.8868` | `0.8680` |
+| `mixed` | standalone multimodal retriever | `0.6285` | `0.5720` |
+| `adaptive` | `text_only` + fallback to `mixed` at `0.66` | `0.9479` | `0.9201` |
+
+Why this happens:
+
+- most bookmark queries are still text-memory queries, so `text_only` remains the strongest baseline
+- pure score-fusion gives image evidence too much influence, even at low weights
+- `mixed` helps on some visual queries, but it is not strong enough to be the main retriever
+- `adaptive` gets the best of both: strong text retrieval by default, visual fallback when the text signal is weak
+
+Current recommendation:
+
+- default search mode: `adaptive`
+- fallback threshold: `0.66`
+- do not use `fused` as the default
+- do not use `mixed` as the default
+
+The current benchmark categories are:
+
+- `tooling`: product, library, framework, or implementation lookups
+- `lexical`: exact-term or phrase-heavy queries
+- `semantic`: broader memory-style meaning queries
+- `visual`: image-led queries where the picture is the main cue
+- `quote_tweet`: queries where the remembered content may live in the quoted child tweet
+- `ai`: model, tooling, or AI-product specific queries
+- `books`: book-cover or book-recommendation retrieval
+- `typography`: font, type specimen, and visual text-style queries
