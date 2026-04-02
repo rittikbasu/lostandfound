@@ -154,3 +154,21 @@ Run local exact top-k search:
 ```bash
 uv run lostandfound search "css animation thinking indicator"
 ```
+
+Show local DB and index health:
+
+```bash
+uv run lostandfound stats
+```
+
+Keep the model warm for multiple queries in one CLI session:
+
+```bash
+uv run lostandfound search --interactive
+```
+
+Search output now includes:
+
+- startup timings for loading the index and model
+- per-query timings for embedding and exact search
+- a simple confidence label based on the top score

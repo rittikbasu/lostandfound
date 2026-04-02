@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import math
+from time import perf_counter
 from typing import Any
 
 import numpy as np
@@ -21,6 +22,7 @@ from .db import (
     get_embedding_vector_state,
     init_db,
     list_embedding_documents,
+    list_embedding_vector_models,
     list_bookmarks,
     list_embedding_vectors,
     load_scraper_state,
@@ -61,6 +63,108 @@ def _assert_bookmarks_accessible(browser: AgentBrowser) -> None:
         raise typer.BadParameter(
             "X bookmarks are not accessible in the attached browser session. Log into x.com first and retry."
         )
+
+
+def _confidence_label(score: float | None, threshold: float) -> str:
+    if score is None:
+        return "none"
+    if score >= threshold + 0.1:
+        return "high"
+    if score >= threshold:
+        return "medium"
+    return "low"
+
+
+def _load_search_runtime(model_name: str) -> dict[str, Any]:
+    paths = discover_paths()
+    init_db(paths.db_path)
+
+    index_started = perf_counter()
+    documents, bookmarks, matrix = load_search_index(paths.db_path, model_name=model_name)
+    index_load_ms = round((perf_counter() - index_started) * 1000, 3)
+    if matrix.size == 0:
+        raise typer.BadParameter(
+            "No stored vectors found for this model. Run `uv run lostandfound embed generate` first."
+        )
+
+    provider = MlxEmbeddingProvider(model_name=model_name)
+    model_started = perf_counter()
+    provider.load()
+    model_load_ms = round((perf_counter() - model_started) * 1000, 3)
+
+    return {
+        "paths": paths,
+        "documents": documents,
+        "bookmarks": bookmarks,
+        "matrix": matrix,
+        "provider": provider,
+        "startup_timings_ms": {
+            "index_load": index_load_ms,
+            "model_load": model_load_ms,
+            "total": round(index_load_ms + model_load_ms, 3),
+        },
+    }
+
+
+def _run_search_query(
+    *,
+    query: str,
+    top_k: int,
+    threshold: float,
+    model_name: str,
+    documents,
+    bookmarks,
+    matrix: np.ndarray,
+    provider: MlxEmbeddingProvider,
+    include_startup_timings: dict[str, float] | None = None,
+) -> dict[str, Any]:
+    embed_started = perf_counter()
+    query_vector = provider.embed_query(query)
+    query_embed_ms = round((perf_counter() - embed_started) * 1000, 3)
+
+    search_started = perf_counter()
+    hits = exact_search(query_vector, documents, bookmarks, matrix, top_k=top_k)
+    exact_search_ms = round((perf_counter() - search_started) * 1000, 3)
+
+    results = []
+    for hit in hits:
+        results.append(
+            {
+                "score": round(hit.score, 6),
+                "bookmark_id": hit.bookmark.bookmark_id,
+                "tweet_id": hit.bookmark.tweet_id,
+                "tweet_url": hit.bookmark.tweet_url,
+                "author": {
+                    "display_name": hit.bookmark.author.display_name,
+                    "handle": hit.bookmark.author.handle,
+                },
+                "tweet_text": hit.bookmark.tweet_text,
+                "quote_tweet": hit.bookmark.quote_tweet.model_dump(mode="json") if hit.bookmark.quote_tweet else None,
+                "media_count": len(hit.bookmark.media),
+                "quote_media_count": len(hit.bookmark.quote_tweet.media) if hit.bookmark.quote_tweet else 0,
+            }
+        )
+
+    best_score = results[0]["score"] if results else None
+    payload = {
+        "query": query,
+        "model_name": model_name,
+        "documents": len(documents),
+        "dimensions": int(matrix.shape[1]) if matrix.size else 0,
+        "top_k": top_k,
+        "threshold": threshold,
+        "confidence": _confidence_label(best_score, threshold),
+        "best_score": best_score,
+        "timings_ms": {
+            "query_embed": query_embed_ms,
+            "exact_search": exact_search_ms,
+            "query_total": round(query_embed_ms + exact_search_ms, 3),
+        },
+        "results": results,
+    }
+    if include_startup_timings is not None:
+        payload["startup_timings_ms"] = include_startup_timings
+    return payload
 
 
 def _run_bookmark_sync(
@@ -187,6 +291,41 @@ def doctor_command() -> None:
     typer.echo(json.dumps(payload, indent=2))
 
 
+@app.command("stats")
+def stats_command(
+    model_name: str = typer.Option(DEFAULT_EMBED_MODEL, help="Embedding model to inspect for search readiness."),
+) -> None:
+    """Show local DB and vector index stats."""
+    paths = discover_paths()
+    init_db(paths.db_path)
+    db_size_bytes = paths.db_path.stat().st_size if paths.db_path.exists() else 0
+    vector_models = []
+    for row in list_embedding_vector_models(paths.db_path):
+        vector_models.append(
+            {
+                "model_name": row["model_name"],
+                "vector_count": int(row["vector_count"]),
+                "dimensions": int(row["max_dimensions"]) if row["max_dimensions"] is not None else None,
+                "updated_at": row["updated_at"],
+            }
+        )
+
+    active_model = next((item for item in vector_models if item["model_name"] == model_name), None)
+    payload = {
+        "db_path": str(paths.db_path),
+        "db_exists": paths.db_path.exists(),
+        "db_size_bytes": db_size_bytes,
+        "db_size_mb": round(db_size_bytes / (1024 * 1024), 3),
+        "bookmark_count": count_bookmarks(paths.db_path),
+        "embedding_document_count": count_embedding_documents(paths.db_path),
+        "embedding_vector_count": count_embedding_vectors(paths.db_path),
+        "vector_models": vector_models,
+        "search_ready": active_model is not None,
+        "active_model": active_model,
+    }
+    typer.echo(json.dumps(payload, indent=2))
+
+
 @embed_app.command("build-docs")
 def build_embedding_docs(
     purge_stale: bool = typer.Option(True, "--purge-stale/--keep-stale", help="Delete embedding docs whose bookmarks no longer exist."),
@@ -300,39 +439,89 @@ def generate_embeddings(
 
 @app.command("search")
 def search_command(
-    query: str,
+    query: str | None = typer.Argument(None),
     top_k: int = typer.Option(10, min=1, help="Maximum number of results to return."),
     model_name: str = typer.Option(DEFAULT_EMBED_MODEL, help="Embedding model used to generate stored vectors."),
+    threshold: float = typer.Option(0.65, min=0.0, max=1.0, help="Score threshold used to label result confidence."),
+    interactive: bool = typer.Option(False, "--interactive", "-i", help="Keep the model and search index warm for multiple queries in one session."),
+    timings: bool = typer.Option(True, "--timings/--no-timings", help="Include timing metadata in the output."),
 ) -> None:
     """Run exact top-k search over locally stored embedding vectors."""
-    paths = discover_paths()
-    init_db(paths.db_path)
-    documents, bookmarks, matrix = load_search_index(paths.db_path, model_name=model_name)
-    if matrix.size == 0:
-        raise typer.BadParameter(
-            "No stored vectors found for this model. Run `uv run lostandfound embed generate` first."
-        )
-    provider = MlxEmbeddingProvider(model_name=model_name)
-    query_vector = provider.embed_query(query)
-    hits = exact_search(query_vector, documents, bookmarks, matrix, top_k=top_k)
-    payload = []
-    for hit in hits:
-        payload.append(
-            {
-                "score": round(hit.score, 6),
-                "bookmark_id": hit.bookmark.bookmark_id,
-                "tweet_id": hit.bookmark.tweet_id,
-                "tweet_url": hit.bookmark.tweet_url,
-                "author": {
-                    "display_name": hit.bookmark.author.display_name,
-                    "handle": hit.bookmark.author.handle,
+    runtime = _load_search_runtime(model_name)
+
+    if interactive:
+        startup = runtime["startup_timings_ms"]
+        typer.echo(
+            json.dumps(
+                {
+                    "model_name": model_name,
+                    "documents": len(runtime["documents"]),
+                    "dimensions": int(runtime["matrix"].shape[1]) if runtime["matrix"].size else 0,
+                    "startup_timings_ms": startup if timings else None,
                 },
-                "tweet_text": hit.bookmark.tweet_text,
-                "quote_tweet": hit.bookmark.quote_tweet.model_dump(mode="json") if hit.bookmark.quote_tweet else None,
-                "media_count": len(hit.bookmark.media),
-                "quote_media_count": len(hit.bookmark.quote_tweet.media) if hit.bookmark.quote_tweet else 0,
-            }
+                indent=2,
+            )
         )
+        if query:
+            payload = _run_search_query(
+                query=query,
+                top_k=top_k,
+                threshold=threshold,
+                model_name=model_name,
+                documents=runtime["documents"],
+                bookmarks=runtime["bookmarks"],
+                matrix=runtime["matrix"],
+                provider=runtime["provider"],
+                include_startup_timings=startup if timings else None,
+            )
+            if not timings:
+                payload.pop("timings_ms", None)
+                payload.pop("startup_timings_ms", None)
+            typer.echo(json.dumps(payload, indent=2, ensure_ascii=False))
+
+        while True:
+            try:
+                prompt_value = input("search> ").strip()
+            except (EOFError, KeyboardInterrupt):
+                typer.echo("")
+                break
+            if not prompt_value:
+                continue
+            if prompt_value.lower() in {"exit", "quit", ":q"}:
+                break
+            payload = _run_search_query(
+                query=prompt_value,
+                top_k=top_k,
+                threshold=threshold,
+                model_name=model_name,
+                documents=runtime["documents"],
+                bookmarks=runtime["bookmarks"],
+                matrix=runtime["matrix"],
+                provider=runtime["provider"],
+                include_startup_timings=None,
+            )
+            if not timings:
+                payload.pop("timings_ms", None)
+            typer.echo(json.dumps(payload, indent=2, ensure_ascii=False))
+        return
+
+    if not query:
+        raise typer.BadParameter("Provide a query or use --interactive.")
+
+    payload = _run_search_query(
+        query=query,
+        top_k=top_k,
+        threshold=threshold,
+        model_name=model_name,
+        documents=runtime["documents"],
+        bookmarks=runtime["bookmarks"],
+        matrix=runtime["matrix"],
+        provider=runtime["provider"],
+        include_startup_timings=runtime["startup_timings_ms"] if timings else None,
+    )
+    if not timings:
+        payload.pop("timings_ms", None)
+        payload.pop("startup_timings_ms", None)
     typer.echo(json.dumps(payload, indent=2, ensure_ascii=False))
 
 

@@ -314,6 +314,24 @@ def list_embedding_vectors(db_path: Path, model_name: str) -> list[sqlite3.Row]:
     return rows
 
 
+def list_embedding_vector_models(db_path: Path) -> list[sqlite3.Row]:
+    with connect(db_path) as conn:
+        rows = conn.execute(
+            """
+            SELECT
+                model_name,
+                COUNT(*) AS vector_count,
+                MIN(dimensions) AS min_dimensions,
+                MAX(dimensions) AS max_dimensions,
+                MAX(updated_at) AS updated_at
+            FROM embedding_vectors
+            GROUP BY model_name
+            ORDER BY model_name ASC
+            """
+        ).fetchall()
+    return rows
+
+
 def delete_embedding_vectors_not_in(db_path: Path, model_name: str, keep_document_ids: set[str]) -> int:
     with connect(db_path) as conn:
         if not keep_document_ids:
