@@ -25,6 +25,13 @@ SHORT_RELATIVE_LABEL_RE = re.compile(r"^\d+[hmd]$")
 URL_FRAGMENT_RE = re.compile(r"^(?:https?://)?[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+$")
 STATUS_TIMESTAMP_RE = re.compile(r"^\d{1,2}:\d{2} [AP]M · [A-Z][a-z]{2} \d{1,2}, \d{4}$")
 METRIC_NOISE_RE = re.compile(r"^[\d.,KMBViews]+$", re.IGNORECASE)
+ARTICLE_FOOTER_LINES = {
+    "Want to publish your own Article?",
+    "Upgrade to Premium",
+    "View quotes",
+    "Relevant",
+    "Show more replies",
+}
 MEDIA_HOST_RE = re.compile(
     r"^https://(?:pbs\.twimg\.com/(?:media|amplify_video_thumb|ext_tw_video_thumb|tweet_video_thumb)|video\.twimg\.com/)"
 )
@@ -1672,8 +1679,48 @@ class XBookmarkScraper:
         normalized = re.sub(r"\r\n?", "\n", text)
         normalized = re.sub(r"[ \t]+\n", "\n", normalized)
         normalized = re.sub(r"\n{3,}", "\n\n", normalized)
-        normalized = normalized.strip()
+        lines = [line.strip() for line in normalized.splitlines()]
+        lines = [line for line in lines if line]
+        lines = self._strip_x_article_chrome(lines)
+        lines = self._strip_article_footer(lines)
+        normalized = "\n".join(lines).strip()
         return normalized if len(normalized) >= 120 else None
+
+    def _strip_x_article_chrome(self, lines: list[str]) -> list[str]:
+        if len(lines) < 3:
+            return lines
+        handle_index = next((index for index, line in enumerate(lines[:8]) if line.startswith("@")), None)
+        if handle_index is None:
+            return lines
+
+        title_lines = lines[:handle_index - 1] if handle_index >= 2 else [lines[0]]
+        body_start = handle_index + 1
+        while body_start < len(lines):
+            line = lines[body_start]
+            if (
+                line == "·"
+                or line == "Follow"
+                or DATE_LABEL_RE.match(line)
+                or FULL_DATE_LABEL_RE.match(line)
+                or SHORT_RELATIVE_LABEL_RE.match(line)
+                or NUMBER_RE.match(line)
+                or METRIC_NOISE_RE.match(line)
+            ):
+                body_start += 1
+                continue
+            break
+
+        if body_start >= len(lines):
+            return lines
+        return [*title_lines, *lines[body_start:]]
+
+    def _strip_article_footer(self, lines: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        for line in lines:
+            if line in ARTICLE_FOOTER_LINES:
+                break
+            cleaned.append(line)
+        return cleaned
 
     def _normalize_tweet_text(self, tweet: dict[str, Any], text: str | None) -> str | None:
         if not text:

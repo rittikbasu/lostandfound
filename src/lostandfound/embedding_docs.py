@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import urllib.parse
 
 from .models import (
     BookmarkEmbeddingDocument,
@@ -14,12 +15,23 @@ from .models import (
 )
 
 WHITESPACE_RE = re.compile(r"\s+")
+TRACKING_QUERY_KEYS = {
+    "utm_source",
+    "utm_medium",
+    "utm_campaign",
+    "utm_term",
+    "utm_content",
+    "utm_id",
+    "taid",
+}
+EMBEDDING_DOCUMENT_PREP_VERSION = "content-v2"
 
 
 def build_embedding_document(record: BookmarkRecord) -> BookmarkEmbeddingDocument:
     content_text = _build_content_text(record)
     media = _collect_media(record)
     payload_for_hash = {
+        "prep_version": EMBEDDING_DOCUMENT_PREP_VERSION,
         "bookmark_id": record.bookmark_id,
         "tweet_id": record.tweet_id,
         "tweet_url": record.tweet_url,
@@ -31,6 +43,7 @@ def build_embedding_document(record: BookmarkRecord) -> BookmarkEmbeddingDocumen
         "article_preview": record.article_preview.model_dump(mode="json") if record.article_preview else None,
         "external_links": [link.model_dump(mode="json") for link in record.external_links],
         "media": [item.model_dump(mode="json") for item in record.media],
+        "content_text": content_text,
     }
     source_hash = hashlib.sha256(
         json.dumps(payload_for_hash, ensure_ascii=False, sort_keys=True).encode("utf-8")
@@ -88,7 +101,7 @@ def _build_content_text(record: BookmarkRecord) -> str:
         sections.append(f"Article:\n{_normalize_text(record.article_preview.full_content)}")
 
     if record.external_links:
-        sections.append(_render_external_links(record.external_links))
+        sections.append(_render_external_links(record.external_links, sections))
 
     if record.media:
         sections.append(_render_media_summary("Media", record.media))
@@ -122,14 +135,25 @@ def _media_refs(items: list[MediaItem], role: str) -> list[EmbeddingMediaRef]:
     return refs
 
 
-def _render_external_links(links: list[ExternalLink]) -> str:
+def _render_external_links(links: list[ExternalLink], existing_sections: list[str]) -> str:
     rendered: list[str] = []
+    existing_text = "\n".join(existing_sections)
+    seen_targets: set[str] = set()
     for link in links:
         target = link.resolved_url or link.url
         if not target:
             continue
+        normalized_target = _normalize_url_for_display(target)
+        if normalized_target in seen_targets:
+            continue
+        if (normalized_target and normalized_target in existing_text) or target in existing_text:
+            seen_targets.add(normalized_target)
+            continue
         display = link.display_text or target
-        rendered.append(f"- {display}: {target}")
+        display = _normalize_link_display(display, normalized_target)
+        rendered.append(f"- {display}: {normalized_target or target}")
+        if normalized_target:
+            seen_targets.add(normalized_target)
     if not rendered:
         return ""
     return "External links:\n" + "\n".join(rendered)
@@ -172,3 +196,21 @@ def _normalize_text(value: str | None) -> str:
     normalized = re.sub(r"\n{3,}", "\n\n", normalized)
     normalized = WHITESPACE_RE.sub(" ", normalized).strip()
     return normalized
+
+
+def _normalize_url_for_display(url: str) -> str:
+    parsed = urllib.parse.urlsplit(url)
+    if not parsed.scheme or not parsed.netloc:
+        return url
+    query_pairs = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+    filtered_pairs = [(key, value) for key, value in query_pairs if key.lower() not in TRACKING_QUERY_KEYS]
+    normalized_query = urllib.parse.urlencode(filtered_pairs, doseq=True)
+    normalized = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, normalized_query, parsed.fragment))
+    return normalized
+
+
+def _normalize_link_display(display: str, normalized_target: str | None) -> str:
+    trimmed = (display or "").strip()
+    if not trimmed:
+        return normalized_target or display
+    return trimmed
