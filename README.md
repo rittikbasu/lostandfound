@@ -31,6 +31,9 @@ project can attach to your logged-in browser session:
 The current extraction workflow and X-specific scraper rules are documented in
 `docs/extraction-playbook.md`.
 
+The bookmark-to-embedding normalization contract is documented in
+`docs/embedding-contract.md`.
+
 ## Python App
 
 Install `uv` if you do not already have it:
@@ -120,4 +123,34 @@ Force-refresh existing rows after improving the extractor:
 
 ```bash
 uv run lostandfound scrape enrich-bookmarks --limit 15 --force
+```
+
+## Embedding Documents
+
+Build embedding-ready documents from the scraped bookmark records:
+
+```bash
+uv run lostandfound embed build-docs
+```
+
+Generate vectors locally with the default MLX Qwen3-VL embedding model:
+
+```bash
+uv run lostandfound embed generate
+```
+
+This currently uses Qwen's local text embedding path and carries image/video
+URLs forward as structured refs for the later multimodal pass. The first run
+will download the model and print batch progress while vectors are written.
+
+Inspect one normalized embedding document:
+
+```bash
+uv run lostandfound embed show-doc <bookmark_id>
+```
+
+Run local exact top-k search:
+
+```bash
+uv run lostandfound search "css animation thinking indicator"
 ```

@@ -5,7 +5,7 @@ import sqlite3
 from datetime import datetime
 from pathlib import Path
 
-from .models import BookmarkRecord
+from .models import BookmarkEmbeddingDocument, BookmarkRecord
 
 
 SCHEMA = """
@@ -32,6 +32,30 @@ CREATE TABLE IF NOT EXISTS scraper_state (
     value_json TEXT NOT NULL,
     updated_at TEXT DEFAULT CURRENT_TIMESTAMP
 );
+
+CREATE TABLE IF NOT EXISTS embedding_documents (
+    document_id TEXT PRIMARY KEY,
+    bookmark_id TEXT NOT NULL,
+    source_hash TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_embedding_documents_bookmark_id
+ON embedding_documents (bookmark_id);
+
+CREATE TABLE IF NOT EXISTS embedding_vectors (
+    document_id TEXT NOT NULL,
+    model_name TEXT NOT NULL,
+    source_hash TEXT NOT NULL,
+    dimensions INTEGER NOT NULL,
+    vector_blob BLOB NOT NULL,
+    updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (document_id, model_name)
+);
+
+CREATE INDEX IF NOT EXISTS idx_embedding_vectors_model_name
+ON embedding_vectors (model_name);
 """
 
 
@@ -163,3 +187,141 @@ def load_scraper_state(db_path: Path, key: str) -> dict | None:
     if row is None:
         return None
     return json.loads(row["value_json"])
+
+
+def upsert_embedding_document(db_path: Path, document: BookmarkEmbeddingDocument) -> None:
+    payload = document.model_dump_json()
+    with connect(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO embedding_documents (
+                document_id,
+                bookmark_id,
+                source_hash,
+                payload_json
+            ) VALUES (?, ?, ?, ?)
+            ON CONFLICT(document_id) DO UPDATE SET
+                bookmark_id = excluded.bookmark_id,
+                source_hash = excluded.source_hash,
+                payload_json = excluded.payload_json,
+                updated_at = CURRENT_TIMESTAMP
+            """,
+            (
+                document.document_id,
+                document.bookmark_id,
+                document.source_hash,
+                payload,
+            ),
+        )
+
+
+def list_embedding_documents(db_path: Path) -> list[BookmarkEmbeddingDocument]:
+    with connect(db_path) as conn:
+        rows = conn.execute("SELECT payload_json FROM embedding_documents ORDER BY rowid DESC").fetchall()
+    return [BookmarkEmbeddingDocument.model_validate(json.loads(row["payload_json"])) for row in rows]
+
+
+def get_embedding_document(db_path: Path, bookmark_id: str) -> BookmarkEmbeddingDocument | None:
+    with connect(db_path) as conn:
+        row = conn.execute(
+            "SELECT payload_json FROM embedding_documents WHERE bookmark_id = ? ORDER BY rowid DESC LIMIT 1",
+            (bookmark_id,),
+        ).fetchone()
+    if row is None:
+        return None
+    return BookmarkEmbeddingDocument.model_validate(json.loads(row["payload_json"]))
+
+
+def count_embedding_documents(db_path: Path) -> int:
+    with connect(db_path) as conn:
+        row = conn.execute("SELECT COUNT(*) AS count FROM embedding_documents").fetchone()
+    return int(row["count"])
+
+
+def delete_embedding_documents_not_in(db_path: Path, keep_bookmark_ids: set[str]) -> int:
+    with connect(db_path) as conn:
+        if not keep_bookmark_ids:
+            cursor = conn.execute("DELETE FROM embedding_documents")
+        else:
+            placeholders = ",".join("?" for _ in keep_bookmark_ids)
+            cursor = conn.execute(
+                f"DELETE FROM embedding_documents WHERE bookmark_id NOT IN ({placeholders})",
+                tuple(sorted(keep_bookmark_ids)),
+            )
+        return int(cursor.rowcount or 0)
+
+
+def upsert_embedding_vector(
+    db_path: Path,
+    document_id: str,
+    model_name: str,
+    source_hash: str,
+    dimensions: int,
+    vector_blob: bytes,
+) -> None:
+    with connect(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO embedding_vectors (
+                document_id,
+                model_name,
+                source_hash,
+                dimensions,
+                vector_blob
+            ) VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(document_id, model_name) DO UPDATE SET
+                source_hash = excluded.source_hash,
+                dimensions = excluded.dimensions,
+                vector_blob = excluded.vector_blob,
+                updated_at = CURRENT_TIMESTAMP
+            """,
+            (document_id, model_name, source_hash, dimensions, vector_blob),
+        )
+
+
+def count_embedding_vectors(db_path: Path, model_name: str | None = None) -> int:
+    with connect(db_path) as conn:
+        if model_name is None:
+            row = conn.execute("SELECT COUNT(*) AS count FROM embedding_vectors").fetchone()
+        else:
+            row = conn.execute(
+                "SELECT COUNT(*) AS count FROM embedding_vectors WHERE model_name = ?",
+                (model_name,),
+            ).fetchone()
+    return int(row["count"])
+
+
+def get_embedding_vector_state(db_path: Path, model_name: str) -> dict[str, str]:
+    with connect(db_path) as conn:
+        rows = conn.execute(
+            "SELECT document_id, source_hash FROM embedding_vectors WHERE model_name = ?",
+            (model_name,),
+        ).fetchall()
+    return {str(row["document_id"]): str(row["source_hash"]) for row in rows}
+
+
+def list_embedding_vectors(db_path: Path, model_name: str) -> list[sqlite3.Row]:
+    with connect(db_path) as conn:
+        rows = conn.execute(
+            """
+            SELECT document_id, source_hash, dimensions, vector_blob
+            FROM embedding_vectors
+            WHERE model_name = ?
+            ORDER BY rowid DESC
+            """,
+            (model_name,),
+        ).fetchall()
+    return rows
+
+
+def delete_embedding_vectors_not_in(db_path: Path, model_name: str, keep_document_ids: set[str]) -> int:
+    with connect(db_path) as conn:
+        if not keep_document_ids:
+            cursor = conn.execute("DELETE FROM embedding_vectors WHERE model_name = ?", (model_name,))
+        else:
+            placeholders = ",".join("?" for _ in keep_document_ids)
+            cursor = conn.execute(
+                f"DELETE FROM embedding_vectors WHERE model_name = ? AND document_id NOT IN ({placeholders})",
+                (model_name, *tuple(sorted(keep_document_ids))),
+            )
+        return int(cursor.rowcount or 0)

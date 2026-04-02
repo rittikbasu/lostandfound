@@ -9,7 +9,11 @@ description = "Local semantic search for X bookmarks."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
+  "mlx-embeddings>=0.1.0",
+  "numpy>=2.4.4",
   "pydantic>=2.8,<3",
+  "torch>=2.11.0",
+  "torchvision>=0.26.0",
   "typer>=0.12,<1",
 ]
 

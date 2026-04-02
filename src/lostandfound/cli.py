@@ -1,31 +1,48 @@
 from __future__ import annotations
 
 import json
+import math
 from typing import Any
 
+import numpy as np
 import typer
 
 from .browser import AgentBrowser
 from .config import discover_paths
 from .db import (
     count_bookmarks,
+    count_embedding_documents,
+    count_embedding_vectors,
     delete_bookmarks_not_in,
+    delete_embedding_documents_not_in,
+    delete_embedding_vectors_not_in,
     finish_import,
+    get_embedding_document,
+    get_embedding_vector_state,
     init_db,
+    list_embedding_documents,
     list_bookmarks,
+    list_embedding_vectors,
     load_scraper_state,
     rotate_db_backup,
     save_scraper_state,
     start_import,
+    upsert_embedding_vector,
+    upsert_embedding_document,
     upsert_bookmark,
 )
+from .embedding_docs import build_embedding_document
+from .embeddings import DEFAULT_EMBED_MODEL, MlxEmbeddingProvider
+from .search import exact_search, load_search_index
 from .x_bookmarks import XBookmarkScraper, records_to_json
 
 app = typer.Typer(help="Local search and ingestion for X bookmarks.")
 browser_app = typer.Typer(help="Utilities for the project-local browser session.")
 scrape_app = typer.Typer(help="Scrapers for X bookmark ingestion.")
+embed_app = typer.Typer(help="Embedding document preparation and local indexing helpers.")
 app.add_typer(browser_app, name="browser")
 app.add_typer(scrape_app, name="scrape")
+app.add_typer(embed_app, name="embed")
 
 
 def _limit_or_none(value: int) -> int | None:
@@ -168,6 +185,155 @@ def doctor_command() -> None:
         "visible_records_detected": len(visible_records),
     }
     typer.echo(json.dumps(payload, indent=2))
+
+
+@embed_app.command("build-docs")
+def build_embedding_docs(
+    purge_stale: bool = typer.Option(True, "--purge-stale/--keep-stale", help="Delete embedding docs whose bookmarks no longer exist."),
+) -> None:
+    """Normalize bookmarks into embedding-ready documents and store them in SQLite."""
+    paths = discover_paths()
+    init_db(paths.db_path)
+    records = list_bookmarks(paths.db_path)
+    existing_by_bookmark_id = {doc.bookmark_id: doc for doc in list_embedding_documents(paths.db_path)}
+
+    upserted = 0
+    unchanged = 0
+    for record in records:
+        document = build_embedding_document(record)
+        existing = existing_by_bookmark_id.get(record.bookmark_id)
+        if existing is not None and existing.source_hash == document.source_hash:
+            unchanged += 1
+            continue
+        upsert_embedding_document(paths.db_path, document)
+        upserted += 1
+
+    stale_deleted = 0
+    if purge_stale:
+        stale_deleted = delete_embedding_documents_not_in(paths.db_path, {record.bookmark_id for record in records})
+
+    typer.echo(
+        json.dumps(
+            {
+                "bookmark_records": len(records),
+                "embedding_documents": count_embedding_documents(paths.db_path),
+                "upserted": upserted,
+                "unchanged": unchanged,
+                "stale_deleted": stale_deleted,
+            },
+            indent=2,
+        )
+    )
+
+
+@embed_app.command("show-doc")
+def show_embedding_doc(bookmark_id: str) -> None:
+    """Print the normalized embedding document for a bookmark."""
+    paths = discover_paths()
+    init_db(paths.db_path)
+    document = get_embedding_document(paths.db_path, bookmark_id)
+    if document is None:
+        raise typer.Exit(code=1)
+    typer.echo(json.dumps(document.model_dump(mode="json"), indent=2, ensure_ascii=False))
+
+
+@embed_app.command("generate")
+def generate_embeddings(
+    model_name: str = typer.Option(DEFAULT_EMBED_MODEL, help="MLX embedding model repo to use."),
+    batch_size: int = typer.Option(4, min=1, help="Documents per embedding batch."),
+    purge_stale: bool = typer.Option(True, "--purge-stale/--keep-stale", help="Delete stale vectors for this model."),
+) -> None:
+    """Generate and persist local vectors for normalized embedding documents."""
+    paths = discover_paths()
+    init_db(paths.db_path)
+    documents = list_embedding_documents(paths.db_path)
+    existing_state = get_embedding_vector_state(paths.db_path, model_name)
+    pending = [document for document in documents if existing_state.get(document.document_id) != document.source_hash]
+    pending.sort(key=lambda document: len(document.content_text))
+
+    provider = MlxEmbeddingProvider(model_name=model_name)
+    upserted = 0
+    dimensions = 0
+    total_batches = math.ceil(len(pending) / batch_size) if pending else 0
+    for batch_index, batch in enumerate(provider.embed_documents(pending, batch_size=batch_size), start=1):
+        dimensions = batch.vectors.shape[1]
+        for index, document_id in enumerate(batch.document_ids):
+            vector = np.asarray(batch.vectors[index], dtype=np.float32)
+            upsert_embedding_vector(
+                paths.db_path,
+                document_id=document_id,
+                model_name=model_name,
+                source_hash=batch.source_hashes[index],
+                dimensions=vector.shape[0],
+                vector_blob=vector.tobytes(),
+            )
+            upserted += 1
+        if total_batches:
+            typer.echo(
+                f"[{batch_index}/{total_batches}] embedded {upserted}/{len(pending)} documents",
+                err=True,
+            )
+
+    stale_deleted = 0
+    if purge_stale:
+        stale_deleted = delete_embedding_vectors_not_in(
+            paths.db_path,
+            model_name=model_name,
+            keep_document_ids={document.document_id for document in documents},
+        )
+
+    typer.echo(
+        json.dumps(
+            {
+                "model_name": model_name,
+                "documents_total": len(documents),
+                "pending": len(pending),
+                "upserted": upserted,
+                "stale_deleted": stale_deleted,
+                "vector_count": count_embedding_vectors(paths.db_path, model_name=model_name),
+                "dimensions": dimensions,
+            },
+            indent=2,
+        )
+    )
+
+
+@app.command("search")
+def search_command(
+    query: str,
+    top_k: int = typer.Option(10, min=1, help="Maximum number of results to return."),
+    model_name: str = typer.Option(DEFAULT_EMBED_MODEL, help="Embedding model used to generate stored vectors."),
+) -> None:
+    """Run exact top-k search over locally stored embedding vectors."""
+    paths = discover_paths()
+    init_db(paths.db_path)
+    documents, bookmarks, matrix = load_search_index(paths.db_path, model_name=model_name)
+    if matrix.size == 0:
+        raise typer.BadParameter(
+            "No stored vectors found for this model. Run `uv run lostandfound embed generate` first."
+        )
+    provider = MlxEmbeddingProvider(model_name=model_name)
+    query_vector = provider.embed_query(query)
+    hits = exact_search(query_vector, documents, bookmarks, matrix, top_k=top_k)
+    payload = []
+    for hit in hits:
+        payload.append(
+            {
+                "score": round(hit.score, 6),
+                "bookmark_id": hit.bookmark.bookmark_id,
+                "tweet_id": hit.bookmark.tweet_id,
+                "tweet_url": hit.bookmark.tweet_url,
+                "author": {
+                    "display_name": hit.bookmark.author.display_name,
+                    "handle": hit.bookmark.author.handle,
+                },
+                "tweet_text": hit.bookmark.tweet_text,
+                "quote_tweet": hit.bookmark.quote_tweet.model_dump(mode="json") if hit.bookmark.quote_tweet else None,
+                "media_count": len(hit.bookmark.media),
+                "quote_media_count": len(hit.bookmark.quote_tweet.media) if hit.bookmark.quote_tweet else 0,
+            }
+        )
+    typer.echo(json.dumps(payload, indent=2, ensure_ascii=False))
 
 
 @app.command("init-db")

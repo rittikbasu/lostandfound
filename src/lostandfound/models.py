@@ -69,6 +69,40 @@ class BookmarkRecord(BaseModel):
     extraction_warnings: list[str] = Field(default_factory=list)
 
 
+class EmbeddingMediaRef(BaseModel):
+    role: Literal["parent", "quote"] = "parent"
+    kind: Literal["image", "video", "gif", "unknown"] = "unknown"
+    url: str | None = None
+    preview_url: str | None = None
+    alt_text: str | None = None
+    duration_ms: int | None = None
+
+
+class EmbeddingDocumentMetadata(BaseModel):
+    tweet_id: str | None = None
+    tweet_url: str | None = None
+    published_at: str | None = None
+    author_display_name: str | None = None
+    author_handle: str | None = None
+    quote_tweet_id: str | None = None
+    quote_tweet_url: str | None = None
+    has_article: bool = False
+    has_quote: bool = False
+    parent_media_count: int = 0
+    quote_media_count: int = 0
+    external_urls: list[str] = Field(default_factory=list)
+
+
+class BookmarkEmbeddingDocument(BaseModel):
+    schema_version: int = 1
+    document_id: str
+    bookmark_id: str
+    source_hash: str
+    content_text: str
+    media: list[EmbeddingMediaRef] = Field(default_factory=list)
+    metadata: EmbeddingDocumentMetadata = Field(default_factory=EmbeddingDocumentMetadata)
+
+
 class BrowserSnapshot(BaseModel):
     origin: str
     refs: dict[str, dict[str, str]]
