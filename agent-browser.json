@@ -1,0 +1,8 @@
+{
+  "cdp": "9222",
+  "headed": true,
+  "executablePath": "/Applications/Chromium.app/Contents/MacOS/Chromium",
+  "defaultTimeout": 25000,
+  "downloadPath": "./artifacts/downloads",
+  "screenshotDir": "./screenshots"
+}
