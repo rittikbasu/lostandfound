@@ -14,14 +14,21 @@ from .db import (
     count_bookmarks,
     count_embedding_documents,
     count_embedding_vectors,
+    count_image_embedding_items,
+    count_image_embedding_vectors,
     delete_bookmarks_not_in,
     delete_embedding_documents_not_in,
     delete_embedding_vectors_not_in,
+    delete_image_embedding_items_not_in,
+    delete_image_embedding_vectors_not_in,
     finish_import,
     get_embedding_document,
     get_embedding_vector_state,
+    get_image_embedding_vector_state,
     init_db,
     list_embedding_documents,
+    list_image_embedding_items,
+    list_image_embedding_vector_models,
     list_embedding_vector_models,
     list_bookmarks,
     list_embedding_vectors,
@@ -31,10 +38,14 @@ from .db import (
     start_import,
     upsert_embedding_vector,
     upsert_embedding_document,
+    upsert_image_embedding_item,
+    upsert_image_embedding_vector,
     upsert_bookmark,
 )
 from .embedding_docs import build_embedding_document
+from .image_embedding_items import build_image_embedding_items
 from .embeddings import DEFAULT_EMBED_MODEL, MlxEmbeddingProvider
+from .media_cache import cache_remote_image
 from .search import exact_search, load_search_index
 from .x_bookmarks import XBookmarkScraper, records_to_json
 
@@ -309,6 +320,16 @@ def stats_command(
                 "updated_at": row["updated_at"],
             }
         )
+    image_vector_models = []
+    for row in list_image_embedding_vector_models(paths.db_path):
+        image_vector_models.append(
+            {
+                "model_name": row["model_name"],
+                "vector_count": int(row["vector_count"]),
+                "dimensions": int(row["max_dimensions"]) if row["max_dimensions"] is not None else None,
+                "updated_at": row["updated_at"],
+            }
+        )
 
     active_model = next((item for item in vector_models if item["model_name"] == model_name), None)
     payload = {
@@ -319,7 +340,10 @@ def stats_command(
         "bookmark_count": count_bookmarks(paths.db_path),
         "embedding_document_count": count_embedding_documents(paths.db_path),
         "embedding_vector_count": count_embedding_vectors(paths.db_path),
+        "image_embedding_item_count": count_image_embedding_items(paths.db_path),
+        "image_embedding_vector_count": count_image_embedding_vectors(paths.db_path),
         "vector_models": vector_models,
+        "image_vector_models": image_vector_models,
         "search_ready": active_model is not None,
         "active_model": active_model,
     }
@@ -430,6 +454,132 @@ def generate_embeddings(
                 "upserted": upserted,
                 "stale_deleted": stale_deleted,
                 "vector_count": count_embedding_vectors(paths.db_path, model_name=model_name),
+                "dimensions": dimensions,
+            },
+            indent=2,
+        )
+    )
+
+
+@embed_app.command("build-image-items")
+def build_image_items(
+    purge_stale: bool = typer.Option(True, "--purge-stale/--keep-stale", help="Delete image items whose source bookmark image no longer exists."),
+) -> None:
+    """Normalize bookmark image media into embedding-ready image items and store them in SQLite."""
+    paths = discover_paths()
+    init_db(paths.db_path)
+    records = list_bookmarks(paths.db_path)
+    existing_by_media_id = {item.media_id: item for item in list_image_embedding_items(paths.db_path)}
+
+    keep_media_ids: set[str] = set()
+    upserted = 0
+    unchanged = 0
+    for record in records:
+        for item in build_image_embedding_items(record):
+            keep_media_ids.add(item.media_id)
+            existing = existing_by_media_id.get(item.media_id)
+            if existing is not None and existing.source_hash == item.source_hash:
+                unchanged += 1
+                continue
+            upsert_image_embedding_item(paths.db_path, item)
+            upserted += 1
+
+    stale_deleted = 0
+    if purge_stale:
+        stale_deleted = delete_image_embedding_items_not_in(paths.db_path, keep_media_ids)
+
+    typer.echo(
+        json.dumps(
+            {
+                "bookmark_records": len(records),
+                "image_embedding_items": count_image_embedding_items(paths.db_path),
+                "upserted": upserted,
+                "unchanged": unchanged,
+                "stale_deleted": stale_deleted,
+            },
+            indent=2,
+        )
+    )
+
+
+@embed_app.command("generate-images")
+def generate_image_embeddings(
+    model_name: str = typer.Option(DEFAULT_EMBED_MODEL, help="MLX embedding model repo to use."),
+    batch_size: int = typer.Option(2, min=1, help="Images per embedding batch."),
+    limit: int = typer.Option(0, min=0, help="Optional limit for incremental testing. Use 0 for all."),
+    purge_stale: bool = typer.Option(True, "--purge-stale/--keep-stale", help="Delete stale image vectors for this model."),
+) -> None:
+    """Download cached bookmark images and generate local vectors for them."""
+    paths = discover_paths()
+    init_db(paths.db_path)
+    all_items = list_image_embedding_items(paths.db_path)
+    items = all_items
+    if limit:
+        items = all_items[:limit]
+    existing_state = get_image_embedding_vector_state(paths.db_path, model_name)
+    pending = [item for item in items if existing_state.get(item.media_id) != item.source_hash]
+
+    download_dir = paths.downloads_dir / "images"
+    resolved_items = []
+    local_paths = []
+    download_failures = []
+    for index, item in enumerate(pending, start=1):
+        try:
+            local_path = cache_remote_image(item.source_url, download_dir)
+        except Exception as exc:
+            download_failures.append({"media_id": item.media_id, "url": item.source_url, "error": str(exc)})
+            continue
+        resolved_items.append(item)
+        local_paths.append(str(local_path))
+        if index == 1 or index % 25 == 0 or index == len(pending):
+            typer.echo(
+                f"[download {index}/{len(pending)}] prepared image cache",
+                err=True,
+            )
+
+    provider = MlxEmbeddingProvider(model_name=model_name)
+    upserted = 0
+    dimensions = 0
+    total_batches = math.ceil(len(resolved_items) / batch_size) if resolved_items else 0
+    for batch_index, batch in enumerate(
+        provider.embed_images(resolved_items, local_paths, batch_size=batch_size),
+        start=1,
+    ):
+        dimensions = batch.vectors.shape[1]
+        for index, media_id in enumerate(batch.media_ids):
+            vector = np.asarray(batch.vectors[index], dtype=np.float32)
+            upsert_image_embedding_vector(
+                paths.db_path,
+                media_id=media_id,
+                model_name=model_name,
+                source_hash=batch.source_hashes[index],
+                dimensions=vector.shape[0],
+                vector_blob=vector.tobytes(),
+            )
+            upserted += 1
+        if total_batches:
+            typer.echo(
+                f"[{batch_index}/{total_batches}] embedded {upserted}/{len(resolved_items)} images",
+                err=True,
+            )
+
+    stale_deleted = 0
+    if purge_stale:
+        keep_ids = {item.media_id for item in all_items}
+        stale_deleted = delete_image_embedding_vectors_not_in(paths.db_path, model_name, keep_ids)
+
+    typer.echo(
+        json.dumps(
+            {
+                "model_name": model_name,
+                "image_items_total": len(all_items),
+                "image_items_scoped": len(items),
+                "pending": len(pending),
+                "downloaded_or_cached": len(resolved_items),
+                "download_failures": len(download_failures),
+                "upserted": upserted,
+                "stale_deleted": stale_deleted,
+                "vector_count": count_image_embedding_vectors(paths.db_path, model_name=model_name),
                 "dimensions": dimensions,
             },
             indent=2,

@@ -6,8 +6,9 @@ from collections.abc import Iterator
 import mlx.core as mx
 import numpy as np
 from mlx_embeddings import load
+from transformers import Qwen3VLProcessor
 
-from .models import BookmarkEmbeddingDocument
+from .models import BookmarkEmbeddingDocument, ImageEmbeddingItem
 
 
 DEFAULT_EMBED_MODEL = "mlx-community/Qwen3-VL-Embedding-2B-4bit"
@@ -21,11 +22,19 @@ class EmbeddingBatch:
     vectors: np.ndarray
 
 
+@dataclass
+class ImageEmbeddingBatch:
+    media_ids: list[str]
+    source_hashes: list[str]
+    vectors: np.ndarray
+
+
 class MlxEmbeddingProvider:
     def __init__(self, model_name: str = DEFAULT_EMBED_MODEL) -> None:
         self.model_name = model_name
         self._model = None
         self._processor = None
+        self._multimodal_processor = None
 
     def load(self) -> None:
         if self._model is None or self._processor is None:
@@ -54,6 +63,26 @@ class MlxEmbeddingProvider:
         vector = self._embed_texts([query_text])
         return vector[0]
 
+    def embed_images(
+        self,
+        items: list[ImageEmbeddingItem],
+        local_paths: list[str],
+        batch_size: int = 2,
+    ) -> Iterator[ImageEmbeddingBatch]:
+        self.load()
+        self._load_multimodal_processor()
+        if not items:
+            return
+        for start in range(0, len(items), batch_size):
+            chunk_items = items[start : start + batch_size]
+            chunk_paths = local_paths[start : start + batch_size]
+            vectors = self._embed_image_paths(chunk_paths)
+            yield ImageEmbeddingBatch(
+                media_ids=[item.media_id for item in chunk_items],
+                source_hashes=[item.source_hash for item in chunk_items],
+                vectors=vectors,
+            )
+
     def _embed_texts(self, texts: list[str]) -> np.ndarray:
         if not texts:
             return np.zeros((0, 0), dtype=np.float32)
@@ -72,14 +101,53 @@ class MlxEmbeddingProvider:
         vectors = np.asarray(output.text_embeds, dtype=np.float32)
         return _l2_normalize(vectors)
 
+    def _embed_image_paths(self, image_paths: list[str]) -> np.ndarray:
+        conversations = []
+        for image_path in image_paths:
+            conversations.append(
+                [
+                    {"role": "system", "content": [{"type": "text", "text": DEFAULT_EMBED_INSTRUCTION}]},
+                    {"role": "user", "content": [{"type": "image", "image": image_path}]},
+                ]
+            )
+        prompts = self._multimodal_processor.apply_chat_template(
+            conversations,
+            tokenize=False,
+            add_generation_prompt=True,
+        )
+        inputs = self._multimodal_processor(
+            text=prompts,
+            images=image_paths,
+            return_tensors="np",
+            padding=True,
+        )
+        converted = {key: mx.array(value) if hasattr(value, "shape") else value for key, value in inputs.items()}
+        output = self._model(**converted)
+        vectors = np.asarray(output.text_embeds, dtype=np.float32)
+        return _l2_normalize(vectors)
+
     def _prepare_text(self, text: str) -> str:
         stripped = text.strip()
         if not stripped:
             stripped = "(empty)"
         return f"{DEFAULT_EMBED_INSTRUCTION}\n\n{stripped}"
 
+    def _load_multimodal_processor(self) -> None:
+        if self._multimodal_processor is not None:
+            return
+        repo = _official_processor_repo(self.model_name)
+        self._multimodal_processor = Qwen3VLProcessor.from_pretrained(repo)
+
 
 def _l2_normalize(vectors: np.ndarray) -> np.ndarray:
     norms = np.linalg.norm(vectors, axis=1, keepdims=True)
     norms = np.where(norms == 0.0, 1.0, norms)
     return vectors / norms
+
+
+def _official_processor_repo(model_name: str) -> str:
+    if "Qwen3-VL-Embedding-2B" in model_name:
+        return "Qwen/Qwen3-VL-Embedding-2B"
+    if "Qwen3-VL-Embedding-8B" in model_name:
+        return "Qwen/Qwen3-VL-Embedding-8B"
+    return "Qwen/Qwen3-VL-Embedding-2B"

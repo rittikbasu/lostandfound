@@ -41,8 +41,13 @@ including the strongest semantic signals from quote tweets and article bodies.
 
 ## media
 
-The `media` array is not embedded yet. It is a staging format for the later
-multimodal pipeline.
+The `media` array is a staging format for the multimodal pipeline.
+
+Current status:
+
+- text documents are embedded and searchable now
+- image media can now be normalized and embedded into a separate image index
+- video media is still preserved as refs only
 
 Each media item stores:
 
@@ -81,6 +86,18 @@ Current behavior: vector generation uses the local text path of
 `Qwen3-VL-Embedding-2B` on MLX. The `media` refs are preserved in the document
 contract so a later pass can add true image/video embeddings without changing
 the rest of the pipeline.
+
+Build image embedding items:
+
+```bash
+uv run lostandfound embed build-image-items
+```
+
+Generate image vectors:
+
+```bash
+uv run lostandfound embed generate-images
+```
 
 Inspect one normalized document:
 

@@ -5,7 +5,7 @@ import sqlite3
 from datetime import datetime
 from pathlib import Path
 
-from .models import BookmarkEmbeddingDocument, BookmarkRecord
+from .models import BookmarkEmbeddingDocument, BookmarkRecord, ImageEmbeddingItem
 
 
 SCHEMA = """
@@ -44,6 +44,17 @@ CREATE TABLE IF NOT EXISTS embedding_documents (
 CREATE INDEX IF NOT EXISTS idx_embedding_documents_bookmark_id
 ON embedding_documents (bookmark_id);
 
+CREATE TABLE IF NOT EXISTS image_embedding_items (
+    media_id TEXT PRIMARY KEY,
+    bookmark_id TEXT NOT NULL,
+    source_hash TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_image_embedding_items_bookmark_id
+ON image_embedding_items (bookmark_id);
+
 CREATE TABLE IF NOT EXISTS embedding_vectors (
     document_id TEXT NOT NULL,
     model_name TEXT NOT NULL,
@@ -56,6 +67,19 @@ CREATE TABLE IF NOT EXISTS embedding_vectors (
 
 CREATE INDEX IF NOT EXISTS idx_embedding_vectors_model_name
 ON embedding_vectors (model_name);
+
+CREATE TABLE IF NOT EXISTS image_embedding_vectors (
+    media_id TEXT NOT NULL,
+    model_name TEXT NOT NULL,
+    source_hash TEXT NOT NULL,
+    dimensions INTEGER NOT NULL,
+    vector_blob BLOB NOT NULL,
+    updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (media_id, model_name)
+);
+
+CREATE INDEX IF NOT EXISTS idx_image_embedding_vectors_model_name
+ON image_embedding_vectors (model_name);
 """
 
 
@@ -251,6 +275,52 @@ def delete_embedding_documents_not_in(db_path: Path, keep_bookmark_ids: set[str]
         return int(cursor.rowcount or 0)
 
 
+def upsert_image_embedding_item(db_path: Path, item: ImageEmbeddingItem) -> None:
+    payload = item.model_dump_json()
+    with connect(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO image_embedding_items (
+                media_id,
+                bookmark_id,
+                source_hash,
+                payload_json
+            ) VALUES (?, ?, ?, ?)
+            ON CONFLICT(media_id) DO UPDATE SET
+                bookmark_id = excluded.bookmark_id,
+                source_hash = excluded.source_hash,
+                payload_json = excluded.payload_json,
+                updated_at = CURRENT_TIMESTAMP
+            """,
+            (item.media_id, item.bookmark_id, item.source_hash, payload),
+        )
+
+
+def list_image_embedding_items(db_path: Path) -> list[ImageEmbeddingItem]:
+    with connect(db_path) as conn:
+        rows = conn.execute("SELECT payload_json FROM image_embedding_items ORDER BY rowid DESC").fetchall()
+    return [ImageEmbeddingItem.model_validate(json.loads(row["payload_json"])) for row in rows]
+
+
+def count_image_embedding_items(db_path: Path) -> int:
+    with connect(db_path) as conn:
+        row = conn.execute("SELECT COUNT(*) AS count FROM image_embedding_items").fetchone()
+    return int(row["count"])
+
+
+def delete_image_embedding_items_not_in(db_path: Path, keep_media_ids: set[str]) -> int:
+    with connect(db_path) as conn:
+        if not keep_media_ids:
+            cursor = conn.execute("DELETE FROM image_embedding_items")
+        else:
+            placeholders = ",".join("?" for _ in keep_media_ids)
+            cursor = conn.execute(
+                f"DELETE FROM image_embedding_items WHERE media_id NOT IN ({placeholders})",
+                tuple(sorted(keep_media_ids)),
+            )
+        return int(cursor.rowcount or 0)
+
+
 def upsert_embedding_vector(
     db_path: Path,
     document_id: str,
@@ -332,6 +402,24 @@ def list_embedding_vector_models(db_path: Path) -> list[sqlite3.Row]:
     return rows
 
 
+def list_image_embedding_vector_models(db_path: Path) -> list[sqlite3.Row]:
+    with connect(db_path) as conn:
+        rows = conn.execute(
+            """
+            SELECT
+                model_name,
+                COUNT(*) AS vector_count,
+                MIN(dimensions) AS min_dimensions,
+                MAX(dimensions) AS max_dimensions,
+                MAX(updated_at) AS updated_at
+            FROM image_embedding_vectors
+            GROUP BY model_name
+            ORDER BY model_name ASC
+            """
+        ).fetchall()
+    return rows
+
+
 def delete_embedding_vectors_not_in(db_path: Path, model_name: str, keep_document_ids: set[str]) -> int:
     with connect(db_path) as conn:
         if not keep_document_ids:
@@ -341,5 +429,67 @@ def delete_embedding_vectors_not_in(db_path: Path, model_name: str, keep_documen
             cursor = conn.execute(
                 f"DELETE FROM embedding_vectors WHERE model_name = ? AND document_id NOT IN ({placeholders})",
                 (model_name, *tuple(sorted(keep_document_ids))),
+            )
+        return int(cursor.rowcount or 0)
+
+
+def upsert_image_embedding_vector(
+    db_path: Path,
+    media_id: str,
+    model_name: str,
+    source_hash: str,
+    dimensions: int,
+    vector_blob: bytes,
+) -> None:
+    with connect(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO image_embedding_vectors (
+                media_id,
+                model_name,
+                source_hash,
+                dimensions,
+                vector_blob
+            ) VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(media_id, model_name) DO UPDATE SET
+                source_hash = excluded.source_hash,
+                dimensions = excluded.dimensions,
+                vector_blob = excluded.vector_blob,
+                updated_at = CURRENT_TIMESTAMP
+            """,
+            (media_id, model_name, source_hash, dimensions, vector_blob),
+        )
+
+
+def count_image_embedding_vectors(db_path: Path, model_name: str | None = None) -> int:
+    with connect(db_path) as conn:
+        if model_name is None:
+            row = conn.execute("SELECT COUNT(*) AS count FROM image_embedding_vectors").fetchone()
+        else:
+            row = conn.execute(
+                "SELECT COUNT(*) AS count FROM image_embedding_vectors WHERE model_name = ?",
+                (model_name,),
+            ).fetchone()
+    return int(row["count"])
+
+
+def get_image_embedding_vector_state(db_path: Path, model_name: str) -> dict[str, str]:
+    with connect(db_path) as conn:
+        rows = conn.execute(
+            "SELECT media_id, source_hash FROM image_embedding_vectors WHERE model_name = ?",
+            (model_name,),
+        ).fetchall()
+    return {str(row["media_id"]): str(row["source_hash"]) for row in rows}
+
+
+def delete_image_embedding_vectors_not_in(db_path: Path, model_name: str, keep_media_ids: set[str]) -> int:
+    with connect(db_path) as conn:
+        if not keep_media_ids:
+            cursor = conn.execute("DELETE FROM image_embedding_vectors WHERE model_name = ?", (model_name,))
+        else:
+            placeholders = ",".join("?" for _ in keep_media_ids)
+            cursor = conn.execute(
+                f"DELETE FROM image_embedding_vectors WHERE model_name = ? AND media_id NOT IN ({placeholders})",
+                (model_name, *tuple(sorted(keep_media_ids))),
             )
         return int(cursor.rowcount or 0)

@@ -103,6 +103,22 @@ class BookmarkEmbeddingDocument(BaseModel):
     metadata: EmbeddingDocumentMetadata = Field(default_factory=EmbeddingDocumentMetadata)
 
 
+class ImageEmbeddingItem(BaseModel):
+    schema_version: int = 1
+    media_id: str
+    bookmark_id: str
+    source_hash: str
+    role: Literal["parent", "quote"] = "parent"
+    position: int = 0
+    source_url: str
+    preview_url: str | None = None
+    alt_text: str | None = None
+    tweet_id: str | None = None
+    tweet_url: str | None = None
+    author_display_name: str | None = None
+    author_handle: str | None = None
+
+
 class BrowserSnapshot(BaseModel):
     origin: str
     refs: dict[str, dict[str, str]]

@@ -172,3 +172,26 @@ Search output now includes:
 - startup timings for loading the index and model
 - per-query timings for embedding and exact search
 - a simple confidence label based on the top score
+
+## Image Embeddings
+
+Normalize bookmark image media into embedding-ready image items:
+
+```bash
+uv run lostandfound embed build-image-items
+```
+
+Generate local image vectors with the same MLX/Qwen model:
+
+```bash
+uv run lostandfound embed generate-images
+```
+
+For incremental testing on a small subset:
+
+```bash
+uv run lostandfound embed generate-images --limit 10
+```
+
+Image media is downloaded on demand into the local cache under
+`artifacts/downloads/images` and reused across runs.
