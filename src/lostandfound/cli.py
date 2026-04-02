@@ -46,7 +46,7 @@ from .embedding_docs import build_embedding_document
 from .image_embedding_items import build_image_embedding_items
 from .embeddings import DEFAULT_EMBED_MODEL, MlxEmbeddingProvider
 from .media_cache import cache_remote_image
-from .search import exact_search, load_search_index
+from .search import exact_image_search, exact_search, fuse_bookmark_hits, load_image_search_index, load_search_index
 from .x_bookmarks import XBookmarkScraper, records_to_json
 
 app = typer.Typer(help="Local search and ingestion for X bookmarks.")
@@ -92,6 +92,7 @@ def _load_search_runtime(model_name: str) -> dict[str, Any]:
 
     index_started = perf_counter()
     documents, bookmarks, matrix = load_search_index(paths.db_path, model_name=model_name)
+    image_items, image_bookmarks, image_matrix = load_image_search_index(paths.db_path, model_name=model_name)
     index_load_ms = round((perf_counter() - index_started) * 1000, 3)
     if matrix.size == 0:
         raise typer.BadParameter(
@@ -108,6 +109,9 @@ def _load_search_runtime(model_name: str) -> dict[str, Any]:
         "documents": documents,
         "bookmarks": bookmarks,
         "matrix": matrix,
+        "image_items": image_items,
+        "image_bookmarks": image_bookmarks,
+        "image_matrix": image_matrix,
         "provider": provider,
         "startup_timings_ms": {
             "index_load": index_load_ms,
@@ -126,7 +130,13 @@ def _run_search_query(
     documents,
     bookmarks,
     matrix: np.ndarray,
+    image_items,
+    image_bookmarks,
+    image_matrix: np.ndarray,
     provider: MlxEmbeddingProvider,
+    use_image_fusion: bool,
+    text_weight: float,
+    image_weight: float,
     include_startup_timings: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     embed_started = perf_counter()
@@ -135,26 +145,66 @@ def _run_search_query(
 
     search_started = perf_counter()
     hits = exact_search(query_vector, documents, bookmarks, matrix, top_k=top_k)
+    image_hits = []
+    if use_image_fusion and image_matrix.size:
+        image_hits = exact_image_search(
+            query_vector,
+            image_items,
+            image_bookmarks,
+            image_matrix,
+            top_k=max(top_k * 3, top_k),
+        )
     exact_search_ms = round((perf_counter() - search_started) * 1000, 3)
 
     results = []
-    for hit in hits:
-        results.append(
-            {
-                "score": round(hit.score, 6),
-                "bookmark_id": hit.bookmark.bookmark_id,
-                "tweet_id": hit.bookmark.tweet_id,
-                "tweet_url": hit.bookmark.tweet_url,
-                "author": {
-                    "display_name": hit.bookmark.author.display_name,
-                    "handle": hit.bookmark.author.handle,
-                },
-                "tweet_text": hit.bookmark.tweet_text,
-                "quote_tweet": hit.bookmark.quote_tweet.model_dump(mode="json") if hit.bookmark.quote_tweet else None,
-                "media_count": len(hit.bookmark.media),
-                "quote_media_count": len(hit.bookmark.quote_tweet.media) if hit.bookmark.quote_tweet else 0,
-            }
+    if use_image_fusion and image_hits:
+        fused_hits = fuse_bookmark_hits(
+            text_hits=hits,
+            image_hits=image_hits,
+            top_k=top_k,
+            text_weight=text_weight,
+            image_weight=image_weight,
         )
+        for hit in fused_hits:
+            bookmark = hit["bookmark"]
+            best_image_item = hit["best_image_item"]
+            results.append(
+                {
+                    "score": round(hit["score"], 6),
+                    "text_score": round(hit["text_score"], 6),
+                    "image_score": round(hit["image_score"], 6),
+                    "bookmark_id": bookmark.bookmark_id,
+                    "tweet_id": bookmark.tweet_id,
+                    "tweet_url": bookmark.tweet_url,
+                    "author": {
+                        "display_name": bookmark.author.display_name,
+                        "handle": bookmark.author.handle,
+                    },
+                    "tweet_text": bookmark.tweet_text,
+                    "quote_tweet": bookmark.quote_tweet.model_dump(mode="json") if bookmark.quote_tweet else None,
+                    "media_count": len(bookmark.media),
+                    "quote_media_count": len(bookmark.quote_tweet.media) if bookmark.quote_tweet else 0,
+                    "best_image_match": best_image_item.model_dump(mode="json") if best_image_item else None,
+                }
+            )
+    else:
+        for hit in hits:
+            results.append(
+                {
+                    "score": round(hit.score, 6),
+                    "bookmark_id": hit.bookmark.bookmark_id,
+                    "tweet_id": hit.bookmark.tweet_id,
+                    "tweet_url": hit.bookmark.tweet_url,
+                    "author": {
+                        "display_name": hit.bookmark.author.display_name,
+                        "handle": hit.bookmark.author.handle,
+                    },
+                    "tweet_text": hit.bookmark.tweet_text,
+                    "quote_tweet": hit.bookmark.quote_tweet.model_dump(mode="json") if hit.bookmark.quote_tweet else None,
+                    "media_count": len(hit.bookmark.media),
+                    "quote_media_count": len(hit.bookmark.quote_tweet.media) if hit.bookmark.quote_tweet else 0,
+                }
+            )
 
     best_score = results[0]["score"] if results else None
     payload = {
@@ -162,8 +212,12 @@ def _run_search_query(
         "model_name": model_name,
         "documents": len(documents),
         "dimensions": int(matrix.shape[1]) if matrix.size else 0,
+        "image_items": len(image_items),
         "top_k": top_k,
         "threshold": threshold,
+        "use_image_fusion": use_image_fusion,
+        "text_weight": text_weight,
+        "image_weight": image_weight,
         "confidence": _confidence_label(best_score, threshold),
         "best_score": best_score,
         "timings_ms": {
@@ -593,6 +647,9 @@ def search_command(
     top_k: int = typer.Option(10, min=1, help="Maximum number of results to return."),
     model_name: str = typer.Option(DEFAULT_EMBED_MODEL, help="Embedding model used to generate stored vectors."),
     threshold: float = typer.Option(0.65, min=0.0, max=1.0, help="Score threshold used to label result confidence."),
+    image_fusion: bool = typer.Option(True, "--image-fusion/--text-only", help="Fuse image embedding hits into the final ranking when image vectors exist."),
+    text_weight: float = typer.Option(0.75, min=0.0, max=1.0, help="Weight for text score when image fusion is enabled."),
+    image_weight: float = typer.Option(0.25, min=0.0, max=1.0, help="Weight for image score when image fusion is enabled."),
     interactive: bool = typer.Option(False, "--interactive", "-i", help="Keep the model and search index warm for multiple queries in one session."),
     timings: bool = typer.Option(True, "--timings/--no-timings", help="Include timing metadata in the output."),
 ) -> None:
@@ -621,7 +678,13 @@ def search_command(
                 documents=runtime["documents"],
                 bookmarks=runtime["bookmarks"],
                 matrix=runtime["matrix"],
+                image_items=runtime["image_items"],
+                image_bookmarks=runtime["image_bookmarks"],
+                image_matrix=runtime["image_matrix"],
                 provider=runtime["provider"],
+                use_image_fusion=image_fusion,
+                text_weight=text_weight,
+                image_weight=image_weight,
                 include_startup_timings=startup if timings else None,
             )
             if not timings:
@@ -647,7 +710,13 @@ def search_command(
                 documents=runtime["documents"],
                 bookmarks=runtime["bookmarks"],
                 matrix=runtime["matrix"],
+                image_items=runtime["image_items"],
+                image_bookmarks=runtime["image_bookmarks"],
+                image_matrix=runtime["image_matrix"],
                 provider=runtime["provider"],
+                use_image_fusion=image_fusion,
+                text_weight=text_weight,
+                image_weight=image_weight,
                 include_startup_timings=None,
             )
             if not timings:
@@ -666,7 +735,13 @@ def search_command(
         documents=runtime["documents"],
         bookmarks=runtime["bookmarks"],
         matrix=runtime["matrix"],
+        image_items=runtime["image_items"],
+        image_bookmarks=runtime["image_bookmarks"],
+        image_matrix=runtime["image_matrix"],
         provider=runtime["provider"],
+        use_image_fusion=image_fusion,
+        text_weight=text_weight,
+        image_weight=image_weight,
         include_startup_timings=runtime["startup_timings_ms"] if timings else None,
     )
     if not timings:

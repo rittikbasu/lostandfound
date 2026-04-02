@@ -155,6 +155,13 @@ Run local exact top-k search:
 uv run lostandfound search "css animation thinking indicator"
 ```
 
+By default, search now fuses the text index with the image index when image
+vectors exist. To compare against the text-only baseline:
+
+```bash
+uv run lostandfound search "css animation thinking indicator" --text-only
+```
+
 Show local DB and index health:
 
 ```bash
@@ -172,6 +179,7 @@ Search output now includes:
 - startup timings for loading the index and model
 - per-query timings for embedding and exact search
 - a simple confidence label based on the top score
+- optional image-score fusion with configurable text/image weights
 
 ## Image Embeddings
 
