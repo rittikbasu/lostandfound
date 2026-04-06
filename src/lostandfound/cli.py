@@ -9,8 +9,7 @@ from typing import Any
 import numpy as np
 import typer
 
-from .browser import AgentBrowser
-from .config import discover_paths
+from .config import AppPaths, discover_paths
 from .db import (
     count_bookmarks,
     count_embedding_documents,
@@ -33,7 +32,6 @@ from .db import (
     list_image_embedding_vector_models,
     list_embedding_vector_models,
     list_bookmarks,
-    list_embedding_vectors,
     load_scraper_state,
     rotate_db_backup,
     save_scraper_state,
@@ -42,7 +40,7 @@ from .db import (
     upsert_embedding_document,
     upsert_image_embedding_item,
     upsert_image_embedding_vector,
-    upsert_bookmark,
+    upsert_bookmarks,
 )
 from .embedding_docs import build_embedding_document
 from .image_embedding_items import build_image_embedding_items
@@ -62,35 +60,33 @@ from .search import (
     load_image_search_index,
     load_search_index,
 )
-from .x_bookmarks import XBookmarkScraper, records_to_json
+from .x_client import XHttpClient, XSessionAuth
+from .x_bookmarks import XBookmarkScraper
+from .x_session import resolve_http_session
 
 app = typer.Typer(help="Local search and ingestion for X bookmarks.")
-browser_app = typer.Typer(help="Utilities for the project-local browser session.")
 scrape_app = typer.Typer(help="Scrapers for X bookmark ingestion.")
 embed_app = typer.Typer(help="Embedding document preparation and local indexing helpers.")
 eval_app = typer.Typer(help="Benchmark and relevance-eval helpers.")
-app.add_typer(browser_app, name="browser")
 app.add_typer(scrape_app, name="scrape")
 app.add_typer(embed_app, name="embed")
 app.add_typer(eval_app, name="eval")
 
 
-def _limit_or_none(value: int) -> int | None:
-    return None if value == 0 else value
-
-
-def _records_equal(left: Any, right: Any) -> bool:
-    return left.model_dump(mode="json") == right.model_dump(mode="json")
-
-
-def _assert_bookmarks_accessible(browser: AgentBrowser) -> None:
-    scraper = XBookmarkScraper(browser)
-    scraper.open_bookmarks()
-    current_url = browser.get_url()
-    if "login" in current_url or "/i/flow/" in current_url:
-        raise typer.BadParameter(
-            "X bookmarks are not accessible in the attached browser session. Log into x.com first and retry."
-        )
+def _build_http_scraper(
+    *,
+    paths: AppPaths,
+    chrome_user_data_dir: str | None = None,
+    chrome_profile_directory: str | None = None,
+    browser_name: str | None = None,
+) -> tuple[XBookmarkScraper, XSessionAuth]:
+    session = resolve_http_session(
+        paths=paths,
+        chrome_user_data_dir=chrome_user_data_dir,
+        chrome_profile_directory=chrome_profile_directory,
+        browser_name=browser_name,
+    )
+    return XBookmarkScraper(client=XHttpClient(session)), session
 
 
 def _confidence_label(score: float | None, threshold: float) -> str:
@@ -126,6 +122,31 @@ def _normalize_eval_modes(mode: list[str]) -> list[str]:
         seen_modes.add(item)
         ordered_modes.append(item)
     return ordered_modes
+
+
+def _truncate_and_normalize_embeddings(
+    vectors: np.ndarray,
+    dimensions: int | None,
+) -> np.ndarray:
+    if dimensions is None or vectors.size == 0:
+        return vectors
+    if vectors.ndim == 1:
+        dims = min(dimensions, vectors.shape[0])
+        if dims == vectors.shape[0]:
+            return vectors
+        truncated = np.asarray(vectors[:dims], dtype=np.float32)
+        norm = float(np.linalg.norm(truncated))
+        if norm == 0.0:
+            return truncated
+        return truncated / norm
+
+    dims = min(dimensions, vectors.shape[1])
+    if dims == vectors.shape[1]:
+        return vectors
+    truncated = np.asarray(vectors[:, :dims], dtype=np.float32)
+    norms = np.linalg.norm(truncated, axis=1, keepdims=True)
+    norms = np.where(norms == 0.0, 1.0, norms)
+    return truncated / norms
 
 
 def _load_search_runtime(model_name: str) -> dict[str, Any]:
@@ -170,6 +191,25 @@ def _load_search_runtime(model_name: str) -> dict[str, Any]:
     }
 
 
+def _runtime_resource_estimates(runtime: dict[str, Any]) -> dict[str, Any]:
+    matrix = runtime["matrix"]
+    mixed_matrix = runtime["mixed_matrix"]
+    image_matrix = runtime["image_matrix"]
+    return {
+        "vector_bytes": {
+            "text": int(matrix.nbytes),
+            "mixed": int(mixed_matrix.nbytes),
+            "image": int(image_matrix.nbytes),
+            "total": int(matrix.nbytes + mixed_matrix.nbytes + image_matrix.nbytes),
+        },
+        "counts": {
+            "text_documents": len(runtime["documents"]),
+            "mixed_documents": len(runtime["mixed_documents"]),
+            "image_items": len(runtime["image_items"]),
+        },
+    }
+
+
 def _run_eval_dataset(
     *,
     dataset,
@@ -180,8 +220,12 @@ def _run_eval_dataset(
     text_weight: float,
     image_weight: float,
     adaptive_threshold: float,
+    embedding_dimensions: int | None,
     warnings: list[str],
 ) -> dict[str, Any]:
+    documents_matrix = _truncate_and_normalize_embeddings(runtime["matrix"], embedding_dimensions)
+    mixed_matrix = _truncate_and_normalize_embeddings(runtime["mixed_matrix"], embedding_dimensions)
+    image_matrix = _truncate_and_normalize_embeddings(runtime["image_matrix"], embedding_dimensions)
     per_query_modes: dict[str, list[dict]] = {item: [] for item in ordered_modes}
 
     for query in dataset.queries:
@@ -191,18 +235,19 @@ def _run_eval_dataset(
             top_k=top_k,
             documents=runtime["documents"],
             bookmarks=runtime["bookmarks"],
-            matrix=runtime["matrix"],
+            matrix=documents_matrix,
             mixed_documents=runtime["mixed_documents"],
             mixed_bookmarks=runtime["mixed_bookmarks"],
-            mixed_matrix=runtime["mixed_matrix"],
+            mixed_matrix=mixed_matrix,
             image_items=runtime["image_items"],
             image_bookmarks=runtime["image_bookmarks"],
-            image_matrix=runtime["image_matrix"],
+            image_matrix=image_matrix,
             provider=runtime["provider"],
             mode="text_only",
             text_weight=text_weight,
             image_weight=image_weight,
             adaptive_threshold=adaptive_threshold,
+            embedding_dimensions=embedding_dimensions,
         )
         mode_results["text_only"] = text_only_rank
         if "fused" in ordered_modes:
@@ -211,18 +256,19 @@ def _run_eval_dataset(
                 top_k=top_k,
                 documents=runtime["documents"],
                 bookmarks=runtime["bookmarks"],
-                matrix=runtime["matrix"],
+                matrix=documents_matrix,
                 mixed_documents=runtime["mixed_documents"],
                 mixed_bookmarks=runtime["mixed_bookmarks"],
-                mixed_matrix=runtime["mixed_matrix"],
+                mixed_matrix=mixed_matrix,
                 image_items=runtime["image_items"],
                 image_bookmarks=runtime["image_bookmarks"],
-                image_matrix=runtime["image_matrix"],
+                image_matrix=image_matrix,
                 provider=runtime["provider"],
                 mode="fused",
                 text_weight=text_weight,
                 image_weight=image_weight,
                 adaptive_threshold=adaptive_threshold,
+                embedding_dimensions=embedding_dimensions,
             )
         if "mixed" in ordered_modes:
             mode_results["mixed"] = _rank_bookmarks_for_query(
@@ -230,18 +276,19 @@ def _run_eval_dataset(
                 top_k=top_k,
                 documents=runtime["documents"],
                 bookmarks=runtime["bookmarks"],
-                matrix=runtime["matrix"],
+                matrix=documents_matrix,
                 mixed_documents=runtime["mixed_documents"],
                 mixed_bookmarks=runtime["mixed_bookmarks"],
-                mixed_matrix=runtime["mixed_matrix"],
+                mixed_matrix=mixed_matrix,
                 image_items=runtime["image_items"],
                 image_bookmarks=runtime["image_bookmarks"],
-                image_matrix=runtime["image_matrix"],
+                image_matrix=image_matrix,
                 provider=runtime["provider"],
                 mode="mixed",
                 text_weight=text_weight,
                 image_weight=image_weight,
                 adaptive_threshold=adaptive_threshold,
+                embedding_dimensions=embedding_dimensions,
             )
         if "adaptive" in ordered_modes:
             mode_results["adaptive"] = _rank_bookmarks_for_query(
@@ -249,18 +296,19 @@ def _run_eval_dataset(
                 top_k=top_k,
                 documents=runtime["documents"],
                 bookmarks=runtime["bookmarks"],
-                matrix=runtime["matrix"],
+                matrix=documents_matrix,
                 mixed_documents=runtime["mixed_documents"],
                 mixed_bookmarks=runtime["mixed_bookmarks"],
-                mixed_matrix=runtime["mixed_matrix"],
+                mixed_matrix=mixed_matrix,
                 image_items=runtime["image_items"],
                 image_bookmarks=runtime["image_bookmarks"],
-                image_matrix=runtime["image_matrix"],
+                image_matrix=image_matrix,
                 provider=runtime["provider"],
                 mode="adaptive",
                 text_weight=text_weight,
                 image_weight=image_weight,
                 adaptive_threshold=adaptive_threshold,
+                embedding_dimensions=embedding_dimensions,
             )
 
         for mode_name in ordered_modes:
@@ -296,6 +344,7 @@ def _run_eval_dataset(
         modes=ordered_modes,
         per_query_modes=per_query_modes,
         startup_timings_ms=runtime["startup_timings_ms"],
+        resource_estimates=_runtime_resource_estimates(runtime),
         warnings=warnings,
     )
     report["top_k"] = top_k
@@ -303,7 +352,45 @@ def _run_eval_dataset(
     report["text_weight"] = text_weight
     report["image_weight"] = image_weight
     report["adaptive_threshold"] = adaptive_threshold
+    report["embedding_dimensions"] = (
+        int(embedding_dimensions)
+        if embedding_dimensions is not None
+        else (int(runtime["matrix"].shape[1]) if runtime["matrix"].size else None)
+    )
     return report
+
+
+def _build_eval_summary_payload(
+    *,
+    report: dict[str, Any],
+    model_name: str,
+    ordered_modes: list[str],
+) -> dict[str, Any]:
+    total_vector_bytes = ((report.get("resource_estimates") or {}).get("vector_bytes") or {}).get("total")
+    mode_comparison: dict[str, dict[str, Any]] = {}
+    for mode_name in ordered_modes:
+        summary = (report.get("summary") or {}).get(mode_name) or {}
+        timings = (report.get("timings") or {}).get(mode_name) or {}
+        query_total = timings.get("query_total") or {}
+        mode_comparison[mode_name] = {
+            "mrr_at_k": summary.get("mrr_at_k"),
+            "ideal_hit_rate_at_k": summary.get("ideal_hit_rate_at_k"),
+            "ndcg_at_k": summary.get("ndcg_at_k"),
+            "avg_query_total_ms": query_total.get("avg"),
+            "failure_count": len((report.get("failures") or {}).get(mode_name) or []),
+        }
+
+    return {
+        "dataset": report["dataset"],
+        "model_name": model_name,
+        "top_k": report["top_k"],
+        "modes": ordered_modes,
+        "startup_total_ms": (report.get("startup_timings_ms") or {}).get("total"),
+        "total_vector_bytes": total_vector_bytes,
+        "mode_comparison": mode_comparison,
+        "adaptive_threshold": report.get("adaptive_threshold"),
+        "report_path": report.get("report_path"),
+    }
 
 
 def _run_search_query(
@@ -485,6 +572,7 @@ def _rank_bookmarks_for_query(
     text_weight: float,
     image_weight: float,
     adaptive_threshold: float,
+    embedding_dimensions: int | None,
 ) -> dict[str, Any]:
     embed_started = perf_counter()
     if mode == "mixed":
@@ -494,6 +582,9 @@ def _rank_bookmarks_for_query(
     mixed_query_vector = None
     if mode == "adaptive":
         mixed_query_vector = provider.embed_mixed_query(query)
+    query_vector = _truncate_and_normalize_embeddings(query_vector, embedding_dimensions)
+    if mixed_query_vector is not None:
+        mixed_query_vector = _truncate_and_normalize_embeddings(mixed_query_vector, embedding_dimensions)
     query_embed_ms = round((perf_counter() - embed_started) * 1000, 3)
 
     text_started = perf_counter()
@@ -584,16 +675,19 @@ def _rank_bookmarks_for_query(
 
 def _run_bookmark_sync(
     max_scrolls: int,
-    scroll_pixels: int,
     stop_after_repeated_batches: int,
-    max_status_fetches: int,
-    max_article_fetches: int,
+    chrome_user_data_dir: str | None = None,
+    chrome_profile_directory: str | None = None,
+    browser_name: str | None = None,
 ) -> dict[str, Any]:
     paths = discover_paths()
     init_db(paths.db_path)
-    browser = AgentBrowser(paths)
-    _assert_bookmarks_accessible(browser)
-    scraper = XBookmarkScraper(browser)
+    scraper, session = _build_http_scraper(
+        paths=paths,
+        chrome_user_data_dir=chrome_user_data_dir,
+        chrome_profile_directory=chrome_profile_directory,
+        browser_name=browser_name,
+    )
     existing_records = {record.bookmark_id: record for record in list_bookmarks(paths.db_path)}
     previous_state = load_scraper_state(paths.db_path, "x_bookmarks_feed")
 
@@ -602,36 +696,33 @@ def _run_bookmark_sync(
         source="x_bookmarks_feed",
         notes={
             "max_scrolls": max_scrolls,
-            "scroll_pixels": scroll_pixels,
             "stop_after_repeated_batches": stop_after_repeated_batches,
-            "max_status_fetches": max_status_fetches,
-            "max_article_fetches": max_article_fetches,
+            "transport": "http_cookies",
+            "browser_name": session.browser_name,
+            "chrome_user_data_dir": str(session.chrome_user_data_dir),
+            "chrome_profile_directory": session.profile_directory,
             "known_before_run": len(existing_records),
             "previous_state": previous_state,
         },
     )
 
     def persist_batch(records: list, progress) -> None:
-        for record in records:
-            upsert_bookmark(paths.db_path, record)
+        upsert_bookmarks(paths.db_path, records)
         save_scraper_state(
             paths.db_path,
             "x_bookmarks_feed",
             {
                 "last_import_id": import_id,
                 **progress.to_dict(),
-                "total_bookmarks_in_db": count_bookmarks(paths.db_path),
+                "total_bookmarks_in_db": len(existing_records),
             },
         )
 
     try:
-        changed_records, summary = scraper.scrape_bookmarks_feed(
+        _changed_records, summary = scraper.scrape_bookmarks_feed(
             existing_records_by_id=existing_records,
             max_scrolls=max_scrolls,
-            scroll_pixels=scroll_pixels,
             stop_after_repeated_batches=stop_after_repeated_batches,
-            enrich_missing=False,
-            max_status_fetches=0,
             on_batch=persist_batch,
         )
 
@@ -639,26 +730,12 @@ def _run_bookmark_sync(
         if summary.safe_to_delete_unseen and summary.seen_bookmark_ids:
             stale_deleted = delete_bookmarks_not_in(paths.db_path, set(summary.seen_bookmark_ids))
 
-        stored_records = list_bookmarks(paths.db_path)
-        deep_updated_records, deep_counts = scraper.deep_enrich_records(
-            stored_records,
-            status_limit=_limit_or_none(max_status_fetches),
-            article_limit=_limit_or_none(max_article_fetches),
-        )
-        deep_changed = 0
-        for before, after in zip(stored_records, deep_updated_records, strict=False):
-            if _records_equal(before, after):
-                continue
-            upsert_bookmark(paths.db_path, after)
-            deep_changed += 1
-
-        summary.status_fetches = deep_counts["status_enriched"]
         state_payload = {
             "last_import_id": import_id,
             **summary.to_dict(),
-            "deep_status_enriched": deep_counts["status_enriched"],
-            "deep_article_enriched": deep_counts["article_enriched"],
-            "deep_changed": deep_changed,
+            "browser_name": session.browser_name,
+            "chrome_user_data_dir": str(session.chrome_user_data_dir),
+            "chrome_profile_directory": session.profile_directory,
             "stale_deleted": stale_deleted,
             "total_bookmarks_in_db": count_bookmarks(paths.db_path),
         }
@@ -669,6 +746,9 @@ def _run_bookmark_sync(
         interrupted_payload = {
             "last_import_id": import_id,
             "interrupted": True,
+            "browser_name": session.browser_name,
+            "chrome_user_data_dir": str(session.chrome_user_data_dir),
+            "chrome_profile_directory": session.profile_directory,
             "total_bookmarks_in_db": count_bookmarks(paths.db_path),
         }
         save_scraper_state(paths.db_path, "x_bookmarks_feed", interrupted_payload)
@@ -679,6 +759,9 @@ def _run_bookmark_sync(
             "last_import_id": import_id,
             "failed": True,
             "error": str(exc),
+            "browser_name": session.browser_name,
+            "chrome_user_data_dir": str(session.chrome_user_data_dir),
+            "chrome_profile_directory": session.profile_directory,
             "total_bookmarks_in_db": count_bookmarks(paths.db_path),
         }
         save_scraper_state(paths.db_path, "x_bookmarks_feed", failed_payload)
@@ -687,21 +770,35 @@ def _run_bookmark_sync(
 
 
 @app.command("doctor")
-def doctor_command() -> None:
-    """Verify browser auth, DB state, and basic bookmarks extraction readiness."""
+def doctor_command(
+    browser_name: str | None = typer.Option(None, "--browser", help="Browser to inspect: arc, chromium, chrome, or brave. Defaults to auto-detect."),
+    chrome_user_data_dir: str | None = typer.Option(None, help="Chromium user data dir for cookie extraction."),
+    chrome_profile_directory: str | None = typer.Option(None, help="Chromium profile directory name. Defaults to auto-detect the logged-in profile."),
+) -> None:
+    """Verify cookie auth, DB state, and browserless bookmarks extraction readiness."""
     paths = discover_paths()
     init_db(paths.db_path)
-    browser = AgentBrowser(paths)
-    scraper = XBookmarkScraper(browser)
-    _assert_bookmarks_accessible(browser)
-    current_url = browser.get_url()
-    visible_records = scraper.scrape_visible_bookmarks(enrich_missing=False, max_status_fetches=0)
+    scraper, session = _build_http_scraper(
+        paths=paths,
+        chrome_user_data_dir=chrome_user_data_dir,
+        chrome_profile_directory=chrome_profile_directory,
+        browser_name=browser_name,
+    )
+    records, summary = scraper.scrape_bookmarks_feed(
+        existing_records_by_id={},
+        max_scrolls=1,
+        stop_after_repeated_batches=1,
+        on_batch=None,
+    )
     payload = {
         "db_path": str(paths.db_path),
         "db_exists": paths.db_path.exists(),
-        "current_url": current_url,
-        "bookmarks_accessible": current_url.startswith("https://x.com/i/bookmarks"),
-        "visible_records_detected": len(visible_records),
+        "browser_name": session.browser_name,
+        "chrome_user_data_dir": str(session.chrome_user_data_dir),
+        "chrome_profile_directory": session.profile_directory,
+        "bookmarks_accessible": True,
+        "first_page_records_detected": len(records),
+        "stopped_reason": summary.stopped_reason,
     }
     typer.echo(json.dumps(payload, indent=2))
 
@@ -1283,6 +1380,7 @@ def eval_run_command(
         text_weight=text_weight,
         image_weight=image_weight,
         adaptive_threshold=adaptive_threshold,
+        embedding_dimensions=None,
         warnings=warnings,
     )
     report["model_name"] = model_name
@@ -1293,19 +1391,11 @@ def eval_run_command(
         report["report_path"] = str(write_report)
 
     if summary_only:
-        summary_payload = {
-            "dataset": report["dataset"],
-            "model_name": model_name,
-            "top_k": top_k,
-            "modes": ordered_modes,
-            "startup_timings_ms": report["startup_timings_ms"],
-            "warnings": warnings,
-            "summary": report["summary"],
-            "per_category": report["per_category"],
-            "failures": report["failures"],
-            "adaptive_threshold": adaptive_threshold,
-            "report_path": report.get("report_path"),
-        }
+        summary_payload = _build_eval_summary_payload(
+            report=report,
+            model_name=model_name,
+            ordered_modes=ordered_modes,
+        )
         typer.echo(json.dumps(summary_payload, indent=2, ensure_ascii=False))
         return
 
@@ -1352,6 +1442,7 @@ def eval_sweep_fusion_command(
         text_weight=1.0,
         image_weight=0.0,
         adaptive_threshold=0.66,
+        embedding_dimensions=None,
         warnings=warnings,
     )
 
@@ -1367,6 +1458,7 @@ def eval_sweep_fusion_command(
             text_weight=text_weight,
             image_weight=weight,
             adaptive_threshold=0.66,
+            embedding_dimensions=None,
             warnings=warnings,
         )
         fused_summary = report["summary"]["fused"]
@@ -1394,8 +1486,10 @@ def eval_sweep_fusion_command(
         "top_k": top_k,
         "threshold": threshold,
         "startup_timings_ms": runtime["startup_timings_ms"],
+        "resource_estimates": _runtime_resource_estimates(runtime),
         "warnings": warnings,
         "baseline_text_only": baseline["summary"]["text_only"],
+        "baseline_text_only_timings": baseline["timings"]["text_only"],
         "baseline_text_only_per_category": baseline["per_category"]["text_only"],
         "sweeps": sweeps,
         "best_by_ndcg": {
@@ -1426,6 +1520,7 @@ def eval_sweep_fusion_command(
             "model_name": model_name,
             "top_k": top_k,
             "baseline_text_only": baseline["summary"]["text_only"],
+            "baseline_text_only_timings": baseline["timings"]["text_only"],
             "best_by_ndcg": payload["best_by_ndcg"],
             "best_by_mrr": payload["best_by_mrr"],
             "best_by_visual_ndcg": payload["best_by_visual_ndcg"],
@@ -1448,6 +1543,145 @@ def eval_sweep_fusion_command(
     typer.echo(json.dumps(payload, indent=2, ensure_ascii=False))
 
 
+@eval_app.command("sweep-dimensions")
+def eval_sweep_dimensions_command(
+    path: Path = typer.Argument(_default_eval_path(), help="Eval dataset JSON file."),
+    top_k: int = typer.Option(10, min=1, help="Ranking depth to evaluate."),
+    model_name: str = typer.Option(DEFAULT_EMBED_MODEL, help="Embedding model used for query vectors and stored indexes."),
+    threshold: float = typer.Option(0.65, min=0.0, max=1.0, help="Score threshold used only for confidence labels in per-query output."),
+    mode: list[str] = typer.Option(
+        ["text_only", "adaptive", "mixed"],
+        "--mode",
+        help="Search mode(s) to evaluate. Repeat the option to compare multiple modes.",
+    ),
+    dimension: list[int] = typer.Option(
+        [2048, 1536, 1024, 768, 512, 256],
+        "--dimension",
+        min=64,
+        help="Embedding dimensions to compare. Repeat the option to provide a custom sweep.",
+    ),
+    text_weight: float = typer.Option(0.9, min=0.0, max=1.0, help="Text score weight for fused mode if included."),
+    image_weight: float = typer.Option(0.1, min=0.0, max=1.0, help="Image score weight for fused mode if included."),
+    adaptive_threshold: float = typer.Option(0.66, min=0.0, max=1.0, help="Adaptive mode switches to mixed retrieval when the text-only top score falls below this."),
+    summary_only: bool = typer.Option(True, "--summary-only/--full", help="Print condensed sweep output by default."),
+    write_report: Path | None = typer.Option(None, "--write-report", help="Optional path to save the full JSON sweep report."),
+) -> None:
+    """Compare lower embedding dimensions against the current benchmark."""
+    dataset = load_eval_dataset(path)
+    runtime = _load_search_runtime(model_name)
+    bookmark_ids = list_bookmark_ids(runtime["paths"].db_path)
+    warnings = validate_dataset_against_bookmarks(dataset, bookmark_ids)
+    ordered_modes = _normalize_eval_modes(mode)
+
+    native_dimensions = int(runtime["matrix"].shape[1]) if runtime["matrix"].size else 0
+    candidate_dimensions: list[int] = []
+    seen_dimensions: set[int] = set()
+    for value in sorted((int(v) for v in dimension), reverse=True):
+        if value > native_dimensions or value in seen_dimensions:
+            continue
+        seen_dimensions.add(value)
+        candidate_dimensions.append(value)
+    if not candidate_dimensions:
+        raise typer.BadParameter(
+            f"No valid dimensions to evaluate. Current stored vectors are {native_dimensions}-d."
+        )
+
+    sweeps: list[dict[str, Any]] = []
+    for dims in candidate_dimensions:
+        report = _run_eval_dataset(
+            dataset=dataset,
+            runtime=runtime,
+            top_k=top_k,
+            threshold=threshold,
+            ordered_modes=ordered_modes,
+            text_weight=text_weight,
+            image_weight=image_weight,
+            adaptive_threshold=adaptive_threshold,
+            embedding_dimensions=dims,
+            warnings=warnings,
+        )
+        sweeps.append(
+            {
+                "dimensions": dims,
+                "bytes_per_vector": dims * 4,
+                "summary": report["summary"],
+                "per_category": report["per_category"],
+                "failures": report["failures"],
+            }
+        )
+
+    best_by_mode: dict[str, dict[str, Any]] = {}
+    for mode_name in ordered_modes:
+        best_by_mode[mode_name] = max(
+            sweeps,
+            key=lambda item: item["summary"][mode_name]["ndcg_at_k"],
+        )
+
+    payload = {
+        "dataset": {
+            "name": dataset.name,
+            "description": dataset.description,
+            "query_count": len(dataset.queries),
+        },
+        "model_name": model_name,
+        "top_k": top_k,
+        "native_dimensions": native_dimensions,
+        "modes": ordered_modes,
+        "threshold": threshold,
+        "text_weight": text_weight,
+        "image_weight": image_weight,
+        "adaptive_threshold": adaptive_threshold,
+        "startup_timings_ms": runtime["startup_timings_ms"],
+        "resource_estimates": _runtime_resource_estimates(runtime),
+        "warnings": warnings,
+        "best_by_mode": {
+            mode_name: {
+                "dimensions": item["dimensions"],
+                "bytes_per_vector": item["bytes_per_vector"],
+                "summary": item["summary"][mode_name],
+            }
+            for mode_name, item in best_by_mode.items()
+        },
+        "sweeps": sweeps,
+    }
+
+    if write_report is not None:
+        write_report.parent.mkdir(parents=True, exist_ok=True)
+        write_report.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        payload["report_path"] = str(write_report)
+
+    if summary_only:
+        condensed = {
+            "dataset": payload["dataset"],
+            "model_name": model_name,
+            "top_k": top_k,
+            "native_dimensions": native_dimensions,
+            "modes": ordered_modes,
+            "resource_estimates": payload["resource_estimates"],
+            "best_by_mode": payload["best_by_mode"],
+            "sweeps": [
+                {
+                    "dimensions": item["dimensions"],
+                    "bytes_per_vector": item["bytes_per_vector"],
+                    **{
+                        f"{mode_name}_mrr_at_k": item["summary"][mode_name]["mrr_at_k"]
+                        for mode_name in ordered_modes
+                    },
+                    **{
+                        f"{mode_name}_ndcg_at_k": item["summary"][mode_name]["ndcg_at_k"]
+                        for mode_name in ordered_modes
+                    },
+                }
+                for item in sweeps
+            ],
+            "report_path": payload.get("report_path"),
+        }
+        typer.echo(json.dumps(condensed, indent=2, ensure_ascii=False))
+        return
+
+    typer.echo(json.dumps(payload, indent=2, ensure_ascii=False))
+
+
 @app.command("init-db")
 def init_db_command() -> None:
     """Initialize the local SQLite database."""
@@ -1459,23 +1693,22 @@ def init_db_command() -> None:
 @app.command("setup")
 def setup_command(
     fresh: bool = typer.Option(True, "--fresh/--reuse-db", help="Rotate any existing SQLite DB to a backup before syncing."),
-    max_scrolls: int = typer.Option(50, min=1, help="Maximum feed batches/pages to scan in the initial shallow pass."),
+    max_scrolls: int = typer.Option(50, min=1, help="Maximum feed batches/pages to scan in the initial sync."),
     stop_after_repeated_batches: int = typer.Option(3, min=1, help="Stop after this many repeated/no-progress feed batches."),
-    max_status_fetches: int = typer.Option(0, min=0, help="Maximum deep status-page enrichments. Use 0 for no limit."),
-    max_article_fetches: int = typer.Option(0, min=0, help="Maximum X-native article enrichments. Use 0 for no limit."),
+    browser_name: str | None = typer.Option(None, "--browser", help="Browser to inspect: arc, chromium, chrome, or brave. Defaults to auto-detect."),
+    chrome_user_data_dir: str | None = typer.Option(None, help="Chromium user data dir for cookie extraction."),
+    chrome_profile_directory: str | None = typer.Option(None, help="Chromium profile directory name. Defaults to auto-detect the logged-in profile."),
 ) -> None:
-    """Prepare local state and immediately run a full shallow+deep bookmark sync."""
+    """Prepare local state and immediately run the browserless bookmark sync."""
     paths = discover_paths()
     backup_path = rotate_db_backup(paths.db_path) if fresh else None
     init_db(paths.db_path)
-    browser = AgentBrowser(paths)
-    _assert_bookmarks_accessible(browser)
     payload = _run_bookmark_sync(
         max_scrolls=max_scrolls,
-        scroll_pixels=1400,
         stop_after_repeated_batches=stop_after_repeated_batches,
-        max_status_fetches=max_status_fetches,
-        max_article_fetches=max_article_fetches,
+        browser_name=browser_name,
+        chrome_user_data_dir=chrome_user_data_dir,
+        chrome_profile_directory=chrome_profile_directory,
     )
     if backup_path is not None:
         payload["backup_db_path"] = str(backup_path)
@@ -1484,129 +1717,39 @@ def setup_command(
 
 @app.command("sync")
 def sync_command(
-    max_scrolls: int = typer.Option(50, min=1, help="Maximum feed batches/pages to scan in the shallow pass."),
-    scroll_pixels: int = typer.Option(1400, min=200, help="Scroll distance per batch when UI scrolling fallback is needed."),
+    max_scrolls: int = typer.Option(50, min=1, help="Maximum feed batches/pages to scan in the sync."),
     stop_after_repeated_batches: int = typer.Option(3, min=1, help="Stop after this many repeated/no-progress feed batches."),
-    max_status_fetches: int = typer.Option(0, min=0, help="Maximum deep status-page enrichments. Use 0 for no limit."),
-    max_article_fetches: int = typer.Option(0, min=0, help="Maximum X-native article enrichments. Use 0 for no limit."),
+    browser_name: str | None = typer.Option(None, "--browser", help="Browser to inspect: arc, chromium, chrome, or brave. Defaults to auto-detect."),
+    chrome_user_data_dir: str | None = typer.Option(None, help="Chromium user data dir for cookie extraction."),
+    chrome_profile_directory: str | None = typer.Option(None, help="Chromium profile directory name. Defaults to auto-detect the logged-in profile."),
 ) -> None:
-    """Run a full shallow feed sync followed by a targeted deep enrichment pass."""
+    """Run the browserless bookmark sync."""
     payload = _run_bookmark_sync(
         max_scrolls=max_scrolls,
-        scroll_pixels=scroll_pixels,
         stop_after_repeated_batches=stop_after_repeated_batches,
-        max_status_fetches=max_status_fetches,
-        max_article_fetches=max_article_fetches,
+        browser_name=browser_name,
+        chrome_user_data_dir=chrome_user_data_dir,
+        chrome_profile_directory=chrome_profile_directory,
     )
     typer.echo(json.dumps(payload, indent=2))
 
 
-@browser_app.command("open")
-def browser_open(url: str) -> None:
-    """Open a URL in the persistent browser session."""
-    browser = AgentBrowser(discover_paths())
-    typer.echo(browser.open(url))
-
-
-@browser_app.command("snapshot")
-def browser_snapshot(interactive_only: bool = True) -> None:
-    """Print the current accessibility snapshot as JSON."""
-    browser = AgentBrowser(discover_paths())
-    snapshot = browser.snapshot(interactive_only=interactive_only)
-    typer.echo(json.dumps(snapshot.model_dump(), indent=2))
-
-
-@browser_app.command("close")
-def browser_close() -> None:
-    """Close all project browser sessions."""
-    browser = AgentBrowser(discover_paths())
-    typer.echo(browser.close_all())
-
-
-@scrape_app.command("visible-bookmarks")
-def scrape_visible_bookmarks(
-    enrich_missing: bool = typer.Option(False, help="Open tweet status pages only for incomplete records."),
-    max_status_fetches: int = typer.Option(3, min=0, help="Maximum status-page enrichments to perform."),
-    persist: bool = typer.Option(False, help="Upsert extracted records into SQLite."),
-) -> None:
-    """Extract visible bookmarks from the current bookmarks page using a list-first strategy."""
-    paths = discover_paths()
-    browser = AgentBrowser(paths)
-    scraper = XBookmarkScraper(browser)
-    records = scraper.scrape_visible_bookmarks(
-        enrich_missing=enrich_missing,
-        max_status_fetches=max_status_fetches,
-    )
-    if persist:
-        init_db(paths.db_path)
-        for record in records:
-            upsert_bookmark(paths.db_path, record)
-    typer.echo(records_to_json(records))
 
 
 @scrape_app.command("bookmarks")
 def scrape_bookmarks(
     max_scrolls: int = typer.Option(50, min=1, help="Maximum feed batches/pages to scan in this run."),
-    scroll_pixels: int = typer.Option(1400, min=200, help="Scroll distance per batch."),
     stop_after_repeated_batches: int = typer.Option(3, min=1, help="Stop after this many repeated/no-progress batches."),
-    max_status_fetches: int = typer.Option(0, min=0, help="Maximum deep status-page enrichments. Use 0 for no limit."),
-    max_article_fetches: int = typer.Option(0, min=0, help="Maximum X-native article enrichments. Use 0 for no limit."),
+    browser_name: str | None = typer.Option(None, "--browser", help="Browser to inspect: arc, chromium, chrome, or brave. Defaults to auto-detect."),
+    chrome_user_data_dir: str | None = typer.Option(None, help="Chromium user data dir for cookie extraction."),
+    chrome_profile_directory: str | None = typer.Option(None, help="Chromium profile directory name. Defaults to auto-detect the logged-in profile."),
 ) -> None:
-    """Run the bookmarks scraper as one shallow feed sync followed by a targeted deep pass."""
+    """Run the browserless bookmarks scraper once."""
     payload = _run_bookmark_sync(
         max_scrolls=max_scrolls,
-        scroll_pixels=scroll_pixels,
         stop_after_repeated_batches=stop_after_repeated_batches,
-        max_status_fetches=max_status_fetches,
-        max_article_fetches=max_article_fetches,
+        browser_name=browser_name,
+        chrome_user_data_dir=chrome_user_data_dir,
+        chrome_profile_directory=chrome_profile_directory,
     )
     typer.echo(json.dumps(payload, indent=2))
-
-
-@scrape_app.command("enrich-bookmarks")
-def enrich_bookmarks(
-    limit: int = typer.Option(10, min=1, help="Maximum stored bookmarks to enrich from status pages."),
-    force: bool = typer.Option(False, help="Re-enrich rows even if they do not currently look incomplete."),
-) -> None:
-    """Revisit stored bookmarks selectively and enrich only the highest-priority incomplete records."""
-    paths = discover_paths()
-    init_db(paths.db_path)
-    browser = AgentBrowser(paths)
-    scraper = XBookmarkScraper(browser)
-    records = list_bookmarks(paths.db_path)
-    updated_records, enriched_count = scraper.enrich_records(records, limit=limit, force=force)
-    for record in updated_records:
-        upsert_bookmark(paths.db_path, record)
-    typer.echo(
-        json.dumps(
-            {
-                "enriched_count": enriched_count,
-                "total_bookmarks_in_db": count_bookmarks(paths.db_path),
-            },
-            indent=2,
-        )
-    )
-
-
-@scrape_app.command("enrich-articles")
-def enrich_articles(
-    limit: int = typer.Option(10, min=1, help="Maximum stored X-native article bookmarks to enrich."),
-) -> None:
-    """Fetch full content only for stored X-native article bookmarks."""
-    paths = discover_paths()
-    init_db(paths.db_path)
-    browser = AgentBrowser(paths)
-    scraper = XBookmarkScraper(browser)
-    records = list_bookmarks(paths.db_path)
-    updated_records, enriched_count = scraper.enrich_article_previews(records, limit=limit)
-    for record in updated_records:
-        upsert_bookmark(paths.db_path, record)
-    typer.echo(
-        json.dumps(
-            {
-                "enriched_count": enriched_count,
-                "total_bookmarks_in_db": count_bookmarks(paths.db_path),
-            },
-            indent=2,
-        )
-    )

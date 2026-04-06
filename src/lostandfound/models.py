@@ -63,8 +63,6 @@ class BookmarkRecord(BaseModel):
     media: list[MediaItem] = Field(default_factory=list)
     engagement: Engagement = Field(default_factory=Engagement)
     scraped_at: str | None = None
-    source_view: Literal["list", "status"] = "list"
-    needs_status_fetch: bool = False
     missing_fields: list[str] = Field(default_factory=list)
     extraction_warnings: list[str] = Field(default_factory=list)
 
@@ -117,9 +115,3 @@ class ImageEmbeddingItem(BaseModel):
     tweet_url: str | None = None
     author_display_name: str | None = None
     author_handle: str | None = None
-
-
-class BrowserSnapshot(BaseModel):
-    origin: str
-    refs: dict[str, dict[str, str]]
-    snapshot: str

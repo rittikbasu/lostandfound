@@ -12,8 +12,8 @@ class AppPaths:
     downloads_dir: Path
     models_dir: Path
     screenshots_dir: Path
-    browser_home: Path
     db_path: Path
+    x_session_pref_path: Path
 
 
 def discover_paths(cwd: Path | None = None) -> AppPaths:
@@ -23,8 +23,8 @@ def discover_paths(cwd: Path | None = None) -> AppPaths:
     downloads_dir = artifacts_dir / "downloads"
     models_dir = root / "models"
     screenshots_dir = root / "screenshots"
-    browser_home = root / ".agent-browser-home"
     db_path = data_dir / "lostandfound.sqlite3"
+    x_session_pref_path = data_dir / "x-session.json"
     return AppPaths(
         root=root,
         data_dir=data_dir,
@@ -32,6 +32,6 @@ def discover_paths(cwd: Path | None = None) -> AppPaths:
         downloads_dir=downloads_dir,
         models_dir=models_dir,
         screenshots_dir=screenshots_dir,
-        browser_home=browser_home,
         db_path=db_path,
+        x_session_pref_path=x_session_pref_path,
     )
