@@ -2,31 +2,25 @@
 
 Local search and retrieval for X bookmarks.
 
-## Browser Automation
+## Browserless X Auth
 
-This project uses `agent-browser` with a project-local daemon home so browser
-automation does not depend on global state.
+Bookmark sync is browserless. The CLI reads your logged-in X session cookies
+from a supported Chromium-family browser on macOS and calls X's bookmarks
+GraphQL endpoint directly.
 
-Use the wrapper script instead of calling `agent-browser` directly:
+Supported browsers:
 
-```bash
-./scripts/agent-browser open https://example.com
-./scripts/agent-browser snapshot -i --json
-```
+- Arc
+- Chromium
+- Google Chrome
+- Brave
 
-The wrapper sets:
-
-- `AGENT_BROWSER_HOME=./.agent-browser-home`
-- `--session lostandfound`
-
-Persistent browser defaults live in `agent-browser.json`.
-
-For authenticated X scraping, launch Chromium with remote debugging so the
-project can attach to your logged-in browser session:
-
-```bash
-"/Applications/Chromium.app/Contents/MacOS/Chromium" --remote-debugging-port=9222
-```
+By default the CLI auto-detects installed browsers, prefers your default
+browser if it is Chromium-based, scans profiles for a logged-in X session, and
+remembers the successful browser/profile for later runs in `data/x-session.json`.
+If the preferred browser has multiple logged-in X profiles, it asks you to
+choose once. You can override that with `--browser`, `--chrome-user-data-dir`, and
+`--chrome-profile-directory`.
 
 The current extraction workflow and X-specific scraper rules are documented in
 `docs/extraction-playbook.md`.
@@ -65,27 +59,17 @@ uv run lostandfound setup
 
 Bookmark data is stored locally in SQLite at `data/lostandfound.sqlite3`.
 
-Sanity-check browser automation through the Python CLI:
+Check cookie auth and first-page extraction:
 
 ```bash
-uv run lostandfound browser open https://example.com
-uv run lostandfound browser snapshot
+uv run lostandfound doctor
 ```
 
-Extract the currently visible X bookmarks with the list-first strategy:
-
-```bash
-uv run lostandfound scrape visible-bookmarks
-```
-
-This now prefers the bookmarks page's own GraphQL timeline payload and only
-falls back to accessibility-tree parsing when the network payload is missing.
-
-Only open tweet status pages for incomplete records:
-
-```bash
-uv run lostandfound scrape visible-bookmarks --enrich-missing --max-status-fetches 3
-```
+The first cookie-backed run may trigger a macOS Keychain prompt so the CLI can
+read the browser's Safe Storage key and decrypt the X session cookies. Choose
+`Always Allow` if you want future runs to stop prompting. The CLI persists only
+the selected browser/profile and Safe Storage item metadata; it does not store
+the decrypted X cookies on disk.
 
 Crawl down the bookmarks feed and persist batches incrementally:
 
@@ -93,13 +77,9 @@ Crawl down the bookmarks feed and persist batches incrementally:
 uv run lostandfound sync --max-scrolls 50
 ```
 
-The feed crawler now prefers cursor-based pagination from X's bookmarks GraphQL
-response and uses the browser only to stay authenticated. It also blocks heavy
-media asset requests during feed ingestion so the browser does less work while
-XHR/GraphQL requests remain available. A full sync now always does both:
-
-- a shallow feed crawl over the full bookmarks timeline
-- a targeted deep pass only for records whose required fields are still missing
+The feed crawler uses cursor-based pagination from X's bookmarks GraphQL
+response. Article content comes from the same payload, so the normal sync path
+does not need a second browser-based enrichment pass.
 
 If the crawl reaches a provable end condition, stale rows not seen in the fresh
 run are deleted safely from SQLite.
@@ -108,24 +88,6 @@ The lower-level scraper entrypoint remains available:
 
 ```bash
 uv run lostandfound scrape bookmarks --max-scrolls 50
-```
-
-Fetch full content only for stored X-native article bookmarks:
-
-```bash
-uv run lostandfound scrape enrich-articles --limit 10
-```
-
-Selectively enrich stored bookmarks from status pages:
-
-```bash
-uv run lostandfound scrape enrich-bookmarks --limit 10
-```
-
-Force-refresh existing rows after improving the extractor:
-
-```bash
-uv run lostandfound scrape enrich-bookmarks --limit 15 --force
 ```
 
 ## Embedding Documents
@@ -252,6 +214,18 @@ Sweep text/image fusion weights on the current benchmark:
 uv run lostandfound eval sweep-fusion data/eval/benchmark.json --summary-only
 ```
 
+Compare Matryoshka-style lower-dimension truncation on the current benchmark:
+
+```bash
+uv run lostandfound eval sweep-dimensions data/eval/benchmark.json --summary-only
+```
+
+When comparing approaches, focus on:
+
+- ranking quality: `MRR@10`, `ideal hit rate@10`, `nDCG@10`
+- average query time
+- total in-memory vector footprint
+
 ## Retrieval Decision
 
 Retrieval modes:
@@ -272,17 +246,24 @@ This choice is benchmarked, not intuitive.
 Core metrics:
 
 - `MRR@10`: how high the first relevant result appears on average
+- `ideal hit rate@10`: how often at least one grade `3` result appears in the top 10
 - `nDCG@10`: how well the whole top-10 ranking is ordered, using graded
   relevance labels
 
+Why we track all three:
+
+- `MRR@10` tells us whether the first good result shows up quickly
+- `ideal hit rate@10` tells us whether the best answer is present at all
+- `nDCG@10` tells us whether the whole results page is ordered well, not just the first hit
+
 On the current `32`-query benchmark:
 
-| Mode | Notes | MRR@10 | nDCG@10 |
-| --- | --- | ---: | ---: |
-| `text_only` | strongest plain-text baseline | `0.9084` | `0.8845` |
-| `fused` | best sweep result at `text=0.95`, `image=0.05` | `0.8868` | `0.8680` |
-| `mixed` | standalone multimodal retriever | `0.6285` | `0.5720` |
-| `adaptive` | `text_only` + fallback to `mixed` at `0.66` | `0.9479` | `0.9201` |
+| Mode | Notes | MRR@10 | Ideal Hit Rate@10 | nDCG@10 |
+| --- | --- | ---: | ---: | ---: |
+| `text_only` | strongest plain-text baseline | `0.9084` | `1.0000` | `0.8845` |
+| `fused` | best sweep result at `text=0.95`, `image=0.05` | `0.8868` | `1.0000` | `0.8680` |
+| `mixed` | standalone multimodal retriever | `0.6285` | `0.5938` | `0.5720` |
+| `adaptive` | `text_only` + fallback to `mixed` at `0.66` | `0.9479` | `1.0000` | `0.9201` |
 
 Why this happens:
 
@@ -298,6 +279,12 @@ Current recommendation:
 - do not use `fused` as the default
 - do not use `mixed` as the default
 
+Dimension note:
+
+- `eval sweep-dimensions` is a useful Matryoshka-style proxy because Qwen3-VL-Embedding supports user-defined output dimensions from `64` to `2048`
+- the current sweep truncates stored/query vectors to the first `N` dimensions and renormalizes them
+- that makes the sweep directionally useful for storage/quality tradeoffs, but it is still not the same as regenerating a native lower-dimension index
+
 The current benchmark categories are:
 
 - `tooling`: product, library, framework, or implementation lookups
@@ -308,3 +295,33 @@ The current benchmark categories are:
 - `ai`: model, tooling, or AI-product specific queries
 - `books`: book-cover or book-recommendation retrieval
 - `typography`: font, type specimen, and visual text-style queries
+
+## Dimension Sweep
+
+Current benchmark command:
+
+```bash
+uv run lostandfound eval sweep-dimensions data/eval/benchmark.json --summary-only
+```
+
+The current sweep is a truncation proxy over the stored vectors, so it is useful
+for directional storage/quality decisions but is still not the same as
+regenerating a native lower-dimension index.
+
+On the current `32`-query benchmark:
+
+| Dims | Bytes / Vector | Text MRR@10 | Text nDCG@10 | Adaptive MRR@10 | Adaptive nDCG@10 | Mixed MRR@10 | Mixed nDCG@10 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `2048` | `8192` | `0.9084` | `0.8845` | `0.9479` | `0.9201` | `0.6285` | `0.5720` |
+| `1536` | `6144` | `0.9068` | `0.8870` | `0.9180` | `0.8983` | `0.6102` | `0.5599` |
+| `1024` | `4096` | `0.8834` | `0.8653` | `0.8951` | `0.8784` | `0.6112` | `0.5618` |
+| `768` | `3072` | `0.8802` | `0.8568` | `0.8958` | `0.8767` | `0.6057` | `0.5614` |
+| `512` | `2048` | `0.8945` | `0.8635` | `0.8906` | `0.8622` | `0.5625` | `0.5307` |
+| `256` | `1024` | `0.8472` | `0.8377` | `0.8722` | `0.8553` | `0.5703` | `0.5370` |
+
+Current recommendation:
+
+- keep `2048` dimensions for the shipped `adaptive` mode
+- `1536` is the only lower-dimension option that looks remotely acceptable, and
+  only for a storage-optimized `text_only` variant
+- `1024` and below are clear quality regressions on this benchmark

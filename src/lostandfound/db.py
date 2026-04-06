@@ -94,11 +94,22 @@ def init_db(db_path: Path) -> None:
     with connect(db_path) as conn:
         conn.executescript(SCHEMA)
 
-
-def upsert_bookmark(db_path: Path, record: BookmarkRecord) -> None:
-    payload = record.model_dump_json()
+def upsert_bookmarks(db_path: Path, records: list[BookmarkRecord]) -> None:
+    if not records:
+        return
+    rows = [
+        (
+            record.bookmark_id,
+            record.tweet_id,
+            record.tweet_url,
+            record.author.handle,
+            record.scraped_at,
+            record.model_dump_json(),
+        )
+        for record in records
+    ]
     with connect(db_path) as conn:
-        conn.execute(
+        conn.executemany(
             """
             INSERT INTO bookmarks (
                 bookmark_id,
@@ -115,14 +126,7 @@ def upsert_bookmark(db_path: Path, record: BookmarkRecord) -> None:
                 scraped_at = excluded.scraped_at,
                 payload_json = excluded.payload_json
             """,
-            (
-                record.bookmark_id,
-                record.tweet_id,
-                record.tweet_url,
-                record.author.handle,
-                record.scraped_at,
-                payload,
-            ),
+            rows,
         )
 
 
